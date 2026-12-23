@@ -1,0 +1,21 @@
+{
+  "name": "lethemnesis",
+  "version": "0.1.0",
+  "description": "Local-first, model-agnostic long-term memory core for one or more AI agents",
+  "license": "MIT",
+  "author": "YukiKaguraA",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"tests/*.test.ts\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
+  }
+}

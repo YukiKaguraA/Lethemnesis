@@ -1,0 +1,40 @@
+{
+  "target": { "space": "project", "project_id": "demo-a" },
+  "seed": {
+    "id": "D1",
+    "rev": 1,
+    "kind": "decision",
+    "stage": "planned",
+    "topic": "import.default",
+    "text": "选择 A，兼容旧格式",
+    "basis": "需求单 req-01",
+    "root_source_ids": ["req-01"]
+  },
+  "writes": [
+    {
+      "operation_id": "op-2",
+      "change": {
+        "kind": "decision",
+        "stage": "planned",
+        "topic": "import.default",
+        "text": "改用 B，旧格式要求已取消",
+        "basis": "需求单 req-17",
+        "root_source_ids": ["req-17"],
+        "replaces": { "id": "D1", "rev": 1 }
+      }
+    },
+    {
+      "operation_id": "op-3",
+      "change": {
+        "kind": "observation",
+        "stage": "tested",
+        "topic": "import.test",
+        "conditions": { "environment": "test", "build": "42" },
+        "next_step": "核对生产状态与实际验收依据",
+        "text": "B 在测试机 build 42 通过",
+        "basis": "报告 R-42，测试机 build 42",
+        "root_source_ids": ["R-42"]
+      }
+    }
+  ]
+}
