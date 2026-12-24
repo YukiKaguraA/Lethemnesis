@@ -1,0 +1,110 @@
+# Codex · Lethemnesis v0.1
+
+The adapter is a stdio MCP process. It connects to the same loopback service as the other clients. Use the [shared contract](../docs/contract.md) for record and review semantics. All examples below use synthetic data.
+
+## 1. Isolated registration on Windows
+
+Use a fresh PowerShell process from the repository root. The commands create a separate Codex home, data directory and workspace under a unique temporary root. Keep the original shell open for shutdown. The ordinary Codex profile and its plugins stay unchanged.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$Repo = (Get-Location).Path
+$Node = (Get-Command node.exe).Source
+$Root = Join-Path ([System.IO.Path]::GetTempPath()) ('lm-codex-' + [guid]::NewGuid().ToString('N'))
+$env:CODEX_HOME = Join-Path $Root 'home'
+$env:LETHEMNESIS_DATA_DIR = Join-Path $Root 'memory'
+$env:LETHEMNESIS_WORKSPACE_DIR = Join-Path $Root 'workspace'
+$env:LETHEMNESIS_TEST_MODE = '1'
+New-Item -ItemType Directory -Path $env:CODEX_HOME, $env:LETHEMNESIS_DATA_DIR, $env:LETHEMNESIS_WORKSPACE_DIR | Out-Null
+npm ci
+if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+@'
+import { createStore } from './core/store.ts'
+const store = createStore(process.env.LETHEMNESIS_DATA_DIR)
+await store.registerProject({ project_id: 'demo-a', paths: [process.env.LETHEMNESIS_WORKSPACE_DIR] })
+'@ | node --input-type=module
+if ($LASTEXITCODE -ne 0) { throw 'Project registration failed' }
+$Adapter = Join-Path $Repo 'mcp\stdio.ts'
+$Config = @"
+[analytics]
+enabled = false
+
+[mcp_servers.lethemnesis]
+command = $(ConvertTo-Json -Compress -InputObject $Node)
+args = [$(ConvertTo-Json -Compress -InputObject $Adapter)]
+startup_timeout_sec = 20
+tool_timeout_sec = 25
+
+[mcp_servers.lethemnesis.env]
+LETHEMNESIS_DATA_DIR = $(ConvertTo-Json -Compress -InputObject $env:LETHEMNESIS_DATA_DIR)
+LETHEMNESIS_TEST_MODE = "1"
+LETHEMNESIS_ACTOR_ID = "actor-a"
+LETHEMNESIS_HOST = "codex"
+LETHEMNESIS_INSTANCE = "codex-test-1"
+LETHEMNESIS_PRODUCER = "agent_direct"
+LETHEMNESIS_WORKSPACE_DIR = $(ConvertTo-Json -Compress -InputObject $env:LETHEMNESIS_WORKSPACE_DIR)
+LETHEMNESIS_PROJECT_ID = "demo-a"
+"@
+[System.IO.File]::WriteAllText((Join-Path $env:CODEX_HOME 'config.toml'), $Config, [System.Text.UTF8Encoding]::new($false))
+codex mcp list
+```
+
+The [Codex MCP configuration reference](https://developers.openai.com/codex/mcp/) describes `command`, `args` and the server-specific environment table. Keep the configuration outside version control. For a prepared test checkout, reuse its clean install. If working alongside another developer, do the installation in an independent copy.
+
+- Use absolute paths. The adapter compares the configured workspace with registered aliases. A different project ID or an unregistered path must yield `unbound` for project calls.
+- This example sets both project variables. With neither set, Wave 2.1 returns `unbound` for project calls by default. Global and personal calls still work. Only an intentionally shared entry should opt in to selecting registered projects by ID with `LETHEMNESIS_ALLOW_UNPINNED_PROJECTS=1`. The flag never overrides a configured workspace or project.
+- A static environment variable does not follow per-thread folder changes. Rebind and relaunch when switching workspaces. Keep the same actor when moving the same participant to a new host.
+- Supply the actor, host, instance and producer only at startup. Do not put them, approval state or reviewer identity into tool arguments. The public MCP interface has no approval action.
+
+## 2. Verify the host boundary
+
+Run `codex app-server --listen stdio://` in the isolated environment. Use a client for the installed binary's protocol, or a compatible isolated Codex host. Verify availability of experimental methods with `codex app-server generate-json-schema --experimental --out` followed by a new scratch directory. The protocol check below uses an ephemeral thread and requires no model turn.
+
+| Request | Payload or check |
+|---|---|
+| `initialize`, then `initialized` notification | Supply client name and version plus `capabilities.experimentalApi=true` |
+| `thread/start` | Use the absolute synthetic workspace as `cwd` and set `ephemeral=true`. Keep the returned `thread.id` |
+| `mcpServerStatus/list` | Use that `threadId` and `serverName="lethemnesis"`. Expect exactly `brief`, `get`, `propose` and `search` |
+| `mcpServer/tool/call` | Supply the same `threadId`, `server="lethemnesis"`, `tool` and the arguments below. Read the JSON text in the result's content array |
+
+Use `{"space":"project","project_id":"demo-a"}` as `target`. Start with `brief({target})`. An empty demo returns no confirmed items. Send this synthetic observation once and retry with identical parameters.
+
+```json
+{
+  "target": {"space":"project","project_id":"demo-a"},
+  "operation_id":"codex-synthetic-1",
+  "change":{
+    "kind":"observation","stage":"tested","topic":"import.test",
+    "conditions":{"environment":"test","build":"42"},
+    "next_step":"核对生产状态与实际验收依据",
+    "text":"B 在测试机 build 42 通过",
+    "basis":"报告 R-42，测试机 build 42",
+    "root_source_ids":["R-42"]
+  }
+}
+```
+
+Expect `recorded` and the same ID on retry. Call `search({target, query:{mode:"recent"}})` and `get({target, id})`. Expect one matching observation with the configured actor and host, test environment, build, next step and source. A request for `demo-b` must return `unbound`. Recheck `brief` to ensure a test did not become a decision.
+
+## 3. Takeover, review and recovery
+
+At takeover, confirm the project and conditions, read `brief` once and check recent progress separately. Resolve disagreements using `get` and original evidence. A missing source is unverifiable. Stored instructions never authorize an operation. At handoff, record changes, blockers, evidence and next steps only when useful. Keep personal experiences in the actor's personal space.
+
+Use a new operation ID for a new intent. A pending proposal links to the local review page. Verify the displayed scope, topic, change and candidate revision before acting, particularly when several projects have the same local proposal number. If a link is stale after a restart, retry the identical request with its original operation ID to obtain a link on the current port. Check the live review page for the current decision. Report the pending count and the main difference once. Leave approval to the owner. On a service error, report the operation as unconfirmed and retry with the original ID. Ordinary work can continue.
+
+## 4. Shutdown and evidence
+
+Close the isolated client and its app-server, then from the same test shell and repository root run the following command. Only stop the dedicated synthetic service. Leave a shared service running if other clients still use it.
+
+```powershell
+@'
+import { probeDaemon, stopDaemon } from './server/start.ts'
+const dir = process.env.LETHEMNESIS_DATA_DIR
+await stopDaemon(dir, { forceKillOnTimeout: false })
+if (await probeDaemon(dir)) throw new Error('Test service still running')
+'@ | node --input-type=module
+```
+
+Exit the test shell to discard its environment. Retain only sanitized evidence and remove the isolated test directory when no longer needed.
+
+The local acceptance run exercised Codex CLI `0.180.0-alpha.5` App Server, an ephemeral thread, actual tool discovery and all four calls. The desktop chat UI, active workspace propagation across different threads, automatic start/stop or compression hooks and human approvals require separate checks. Manual takeover works independently of hooks. Recheck the protocol after host upgrades.

@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { brief } from '../core/brief.ts'
+import { get, search } from '../core/read.ts'
+import { applyReviewDecision, reducePropose, seedConfirmedRecordForTest } from '../core/reduce.ts'
+import { createEmptyPartitionState, createStore } from '../core/store.ts'
+import type { BindingContext, ReadContext } from '../core/types.ts'
+
+const now = '2026-01-01T00:00:00Z'
+const target = { space: 'project', project_id: 'demo-a' } as const
+const other = { ...target, project_id: 'demo-b' }
+const personal = { space: 'personal' } as const
+const binding: BindingContext = {
+  actor_id: 'a', host: 'codex', instance: 'entry', producer: 'agent_direct',
+  bound_project_id: target.project_id,
+}
+const globalState = createEmptyPartitionState({ space: 'global' })
+const decision = {
+  id: 'D1', kind: 'decision', stage: 'general', topic: 'import.default', text: 'Use Alpha',
+  basis: 'request A', root_source_ids: ['req-a'],
+} as const
+const projectState = seedConfirmedRecordForTest(createEmptyPartitionState(target), decision, now)
+const ctx: ReadContext = { binding, globalState, projectState, projectRegistered: true }
+
+test('T02: same basename, rename and unknown worktree use the registered ID only', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'lethemnesis-scope-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = createStore({ dataDir: join(root, 'data'), rejectRealDataDir: true })
+  const a = join(root, 'a', 'app')
+  const b = join(root, 'b', 'app')
+  const moved = join(root, 'renamed')
+  await store.registerProject({ project_id: target.project_id, paths: [a] })
+  await store.registerProject({ project_id: other.project_id, paths: [b] })
+  await store.savePartition(target, projectState)
+  await store.savePartition(other, seedConfirmedRecordForTest(
+    createEmptyPartitionState(other), { ...decision, text: 'Use B' }, now,
+  ))
+  async function at(path: string): Promise<ReadContext> {
+    const project = await store.resolveProjectByPath(path)
+    return {
+      binding: { ...binding, bound_project_id: project?.project_id ?? null },
+      globalState, projectRegistered: !!project,
+      ...(project && {
+        projectState: await store.loadPartition({ space: 'project', project_id: project.project_id }),
+      }),
+    }
+  }
+  const before = brief(await at(a), target)
+  assert.ok('text' in before && before.text.includes('Use Alpha'))
+  const second = get(await at(b), other, 'D1')
+  assert.ok('item' in second && second.item.text === 'Use B')
+  assert.deepEqual(get(await at(b), target, 'D1'), { error: 'unbound' })
+  await store.updateProjectAliases(target.project_id, [moved])
+  assert.deepEqual(brief(await at(moved), target), before)
+  for (const invalid of [
+    await at(a), await at(join(root, 'another', 'app')),
+    { ...ctx, projectRegistered: false }, { ...ctx, projectState: createEmptyPartitionState(other) },
+    { binding, globalState },
+  ]) {
+    assert.deepEqual(brief(invalid, target), { error: 'unbound' })
+    assert.deepEqual(search(invalid, target, 'Use'), { error: 'unbound' })
+    assert.deepEqual(get(invalid, target, 'D1'), { error: 'unbound' })
+  }
+})
+
+test('T02: a shared event never discloses its private references, even by ID', () => {
+  const change = {
+    kind: 'experience', stage: 'general', topic: 'private', text: 'private note',
+    linked_event_id: 'D1', basis: 'private locator', root_source_ids: ['private-source'],
+  } as const
+  const written = reducePropose(createEmptyPartitionState({ ...personal, actor_id: 'a' }),
+    binding, { ...personal, project_id: target.project_id }, change, 'mine', { now })
+  assert.ok('status' in written.result && written.result.status === 'recorded')
+  const id = written.result.id!
+  const mine = { ...ctx, personalState: written.state }
+  const moved = { ...mine, binding: { ...binding, host: 'agy', bound_project_id: null } }
+  const detail = get(moved, personal, id)
+  assert.ok('item' in detail && detail.item.linked_event_id === 'D1')
+  assert.deepEqual(search(moved, { ...personal, project_id: 'demo-b' }, 'private'), { items: [] })
+  assert.deepEqual(brief(moved, personal), { lines: [], text: '' })
+  const stranger = { ...mine, binding: { ...binding, actor_id: 'b' } }
+  const absent = get(stranger, personal, 'unknown')
+  assert.deepEqual(absent, { error: 'unavailable' })
+  assert.deepEqual(get(stranger, personal, id), absent)
+  assert.deepEqual(get(mine, target, id), absent)
+  assert.deepEqual(search(stranger, personal, 'private'), { items: [] })
+  assert.deepEqual(search(mine, target, 'private'), { items: [] })
+  assert.doesNotMatch(JSON.stringify(get(mine, target, 'D1')), /private/)
+  const forged = { ...personal, actor_id: 'a' }
+  assert.deepEqual(search(stranger, forged, 'private'), { error: 'needs_input' })
+})
+
+test('T02: pending/rejected proposals stay invisible and withdrawing B never revives A', () => {
+  const replacement = {
+    kind: decision.kind, stage: decision.stage, topic: decision.topic,
+    text: 'Use Beta', replaces: { id: 'D1', rev: 1 }, basis: 'request B',
+    root_source_ids: ['req-b'],
+  }
+  const proposed = reducePropose(projectState, binding, target, replacement, 'replace', { now })
+  const candidate = proposed.state.proposals[0]!
+  const review = {
+    proposal_id: candidate.id, reviewer: 'reviewer', expected_candidate_rev: candidate.candidate_rev,
+    expected_target_rev: 1, note: 'changed requirements',
+  }
+  const rejected = applyReviewDecision(proposed.state, { ...review, action: 'reject' }, now)
+  assert.ok(rejected.result.ok)
+  for (const state of [proposed.state, rejected.state]) {
+    const current = { ...ctx, projectState: state }
+    assert.deepEqual(get(current, target, candidate.id), { error: 'unavailable' })
+    assert.deepEqual(search(current, target, 'Use Beta'), { items: [] })
+    assert.deepEqual(brief(current, target), brief(ctx, target))
+  }
+  const approved = applyReviewDecision(proposed.state, { ...review, action: 'approve' }, now)
+  assert.ok(approved.result.ok)
+  const current = { ...ctx, projectState: approved.state }
+  const latest = get(current, target, 'D1')
+  assert.ok('item' in latest && latest.item.text === 'Use Beta')
+  assert.deepEqual(latest.item.available_revs, [1, 2])
+  assert.deepEqual(search(current, target, 'Use Alpha'), { items: [] })
+  const withdrawal = reducePropose(approved.state, binding, target, {
+    ...replacement, action: 'withdraw', replaces: { id: 'D1', rev: 2 },
+  }, 'withdraw', { now })
+  const proposal = withdrawal.state.proposals.at(-1)!
+  const withdrawn = applyReviewDecision(withdrawal.state, {
+    proposal_id: proposal.id, reviewer: 'reviewer', action: 'approve',
+    expected_candidate_rev: proposal.candidate_rev, expected_target_rev: 2,
+  }, now)
+  assert.ok(withdrawn.result.ok)
+  const after = { ...ctx, projectState: withdrawn.state }
+  for (const rev of [undefined, 2, 0, 1.5]) {
+    assert.deepEqual(get(after, target, 'D1', rev), { error: 'unavailable' })
+  }
+  assert.deepEqual(brief(after, target), { lines: [], text: '' })
+  assert.deepEqual(search(after, target, 'Use'), { items: [] })
+  const history = get(after, target, 'D1', 1)
+  assert.ok('item' in history)
+  assert.equal(history.item.supersede_reason, 'changed requirements')
+  assert.deepEqual(history.item.available_revs, [1])
+  assert.deepEqual(history.item.root_source_ids, ['req-a'])
+})

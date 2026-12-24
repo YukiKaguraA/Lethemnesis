@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!--CSRF_META-->
+  <title>Lethemnesis · 本地审核台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <div class="brand-group">
+        <h1 class="brand-title">Lethemnesis · 本地审核台</h1>
+        <span id="host-badge" class="badge badge-loopback">127.0.0.1 本地回环</span>
+        <span class="badge badge-schema">v0.1 · 纯文本安全渲染</span>
+      </div>
+      <div class="topbar-controls">
+        <div class="stat-pills" aria-live="polite">
+          <span class="stat-pill stat-pill-pending">待审 <strong id="stat-pending">0</strong></span>
+          <span class="stat-pill stat-pill-history">已处理 <strong id="stat-history">0</strong></span>
+        </div>
+        <label class="reviewer-field" for="reviewer-input">
+          <span class="field-inline-label">审核人</span>
+          <input id="reviewer-input" type="text" value="owner" autocomplete="off" maxlength="64">
+        </label>
+        <button id="refresh-btn" type="button" class="btn btn-secondary">刷新状态</button>
+      </div>
+    </div>
+    <nav class="nav-tabs" role="tablist" aria-label="审核导航">
+      <button id="tab-btn-pending" type="button" role="tab" class="tab-btn is-active" data-tab="pending" aria-selected="true" aria-controls="panel-pending">
+        待审队列 <span id="tab-count-pending" class="tab-count">0</span>
+      </button>
+      <button id="tab-btn-history" type="button" role="tab" class="tab-btn" data-tab="history" aria-selected="false" aria-controls="panel-history">
+        已处理历史 <span id="tab-count-history" class="tab-count">0</span>
+      </button>
+      <button id="tab-btn-transfer" type="button" role="tab" class="tab-btn" data-tab="transfer" aria-selected="false" aria-controls="panel-transfer">
+        导出与恢复
+      </button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section id="alert-banner" class="banner banner-warning" role="alert" hidden>
+      <div class="banner-body">
+        <strong id="alert-title" class="banner-title"></strong>
+        <p id="alert-message" class="banner-message"></p>
+      </div>
+      <div class="banner-actions">
+        <button id="alert-refresh-btn" type="button" class="btn btn-warning-solid" hidden>刷新并查看最新差异</button>
+        <button id="alert-dismiss-btn" type="button" class="btn btn-ghost">关闭</button>
+      </div>
+    </section>
+
+    <section id="brief-banner" class="banner banner-success" aria-live="polite" hidden>
+      <div class="banner-body">
+        <strong id="brief-summary-title" class="banner-title"></strong>
+        <div id="brief-preview-box" class="brief-preview-box" hidden>
+          <div class="brief-preview-heading">已重算的 L0 摘要预览（仅含当前已确认结论）</div>
+          <ul id="brief-lines" class="brief-lines"></ul>
+        </div>
+      </div>
+      <div class="banner-actions">
+        <button id="brief-dismiss-btn" type="button" class="btn btn-ghost">关闭</button>
+      </div>
+    </section>
+
+    <section id="highlight-notice" class="highlight-notice" role="status" hidden></section>
+
+    <!-- Tab 1: Pending Inbox -->
+    <section id="panel-pending" class="tab-panel" data-panel="pending" role="tabpanel" aria-labelledby="tab-btn-pending">
+      <div class="toolbar card">
+        <div class="toolbar-row">
+          <div class="filter-group">
+            <label class="control-label" for="pending-scope-filter">范围筛选</label>
+            <select id="pending-scope-filter" class="select-input">
+              <option value="all">全部范围</option>
+            </select>
+          </div>
+          <div class="filter-group filter-grow">
+            <label class="control-label" for="pending-search-input">按主题或内容过滤</label>
+            <input id="pending-search-input" type="search" class="text-input" placeholder="输入主题、提议 ID、依据或正文关键词…">
+          </div>
+        </div>
+        <div class="toolbar-row toolbar-batch-row">
+          <div class="batch-status-group">
+            <span id="batch-selected-label" class="batch-selected-label">已选 0 项（默认不勾选，仅提交当前可见勾选项，互斥项不可同时批量通过）</span>
+            <button id="batch-clear-btn" type="button" class="btn btn-ghost btn-sm" disabled>清空勾选</button>
+          </div>
+          <div class="batch-action-group">
+            <input id="batch-note-input" type="text" class="text-input batch-note-input" placeholder="批量审核备注（可选）" maxlength="300">
+            <button id="batch-approve-btn" type="button" class="btn btn-approve" disabled>批量通过</button>
+            <button id="batch-reject-btn" type="button" class="btn btn-reject" disabled>批量驳回</button>
+          </div>
+        </div>
+        <div id="batch-warning" class="inline-warning" role="status" hidden></div>
+        <div id="batch-results" class="batch-results" aria-live="polite" hidden></div>
+      </div>
+
+      <div id="pending-list" class="pending-list"></div>
+    </section>
+
+    <!-- Tab 2: History -->
+    <section id="panel-history" class="tab-panel" data-panel="history" role="tabpanel" aria-labelledby="tab-btn-history" hidden>
+      <div class="toolbar card">
+        <div class="toolbar-row">
+          <div class="filter-group">
+            <label class="control-label" for="history-status-filter">处理结果</label>
+            <select id="history-status-filter" class="select-input">
+              <option value="all">全部结果</option>
+              <option value="approved">已通过 (approved)</option>
+              <option value="rejected">已驳回 (rejected)</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label class="control-label" for="history-scope-filter">范围筛选</label>
+            <select id="history-scope-filter" class="select-input">
+              <option value="all">全部范围</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div id="history-list" class="history-list"></div>
+    </section>
+
+    <!-- Tab 3: Export & Restore -->
+    <section id="panel-transfer" class="tab-panel" data-panel="transfer" role="tabpanel" aria-labelledby="tab-btn-transfer" hidden>
+      <div class="transfer-grid">
+        <section class="card transfer-card">
+          <h2 class="section-title">范围导出 (Export)</h2>
+          <p class="section-hint">
+            默认仅导出所选项目。全局空间与个人空间须分别显式勾选，不沿引用扩权。导出包不含访问凭据、本机路径映射或派生索引。
+          </p>
+          <form id="export-form" class="form-stack">
+            <div class="form-field">
+              <label class="control-label" for="export-project-select">项目范围（默认仅导出所选项目）</label>
+              <select id="export-project-select" class="select-input"></select>
+            </div>
+            <label class="checkbox-row" for="export-include-global">
+              <input id="export-include-global" type="checkbox">
+              <span>额外包含全局空间 (<code>global</code>)</span>
+            </label>
+            <div class="personal-export-box">
+              <label class="checkbox-row" for="export-include-personal">
+                <input id="export-include-personal" type="checkbox">
+                <span>额外包含指定角色的个人空间 (<code>personal</code>)</span>
+              </label>
+              <div class="form-field">
+                <label class="control-label" for="export-personal-actor">个人空间角色 ID (<code>actor_id</code>)</label>
+                <input id="export-personal-actor" type="text" class="text-input" list="personal-actors-list" placeholder="勾选后选择或输入 actor_id" disabled autocomplete="off">
+                <datalist id="personal-actors-list"></datalist>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button id="export-submit-btn" type="submit" class="btn btn-primary">生成 JSON 导出包</button>
+            </div>
+          </form>
+          <div id="export-status" class="status-box" aria-live="polite" hidden></div>
+          <div id="export-output-section" class="export-output-section" hidden>
+            <div id="export-meta" class="meta-chips"></div>
+            <div class="form-actions">
+              <button id="export-download-btn" type="button" class="btn btn-secondary">下载 .export.json</button>
+              <button id="export-copy-btn" type="button" class="btn btn-ghost">复制 JSON</button>
+            </div>
+            <label class="control-label" for="export-json-output">导出包内容预览（UTF-8 JSON）</label>
+            <textarea id="export-json-output" class="code-textarea" rows="12" readonly></textarea>
+          </div>
+        </section>
+
+        <section class="card transfer-card">
+          <h2 class="section-title">空目录恢复 (Restore)</h2>
+          <p class="section-hint">
+            仅支持恢复到全新的空目录；拒绝覆盖非空目录、仓库目录或受保护真实库，遇到未知格式版本将中止导入。恢复后请确认项目与身份重新绑定。
+          </p>
+          <form id="restore-form" class="form-stack">
+            <div class="form-field">
+              <label class="control-label" for="restore-target-dir">目标空目录绝对路径 (<code>target_data_dir</code>)</label>
+              <input id="restore-target-dir" type="text" class="text-input" placeholder="例如：C:\temp\lethemnesis-restored" required autocomplete="off">
+            </div>
+            <div class="form-field">
+              <label class="control-label" for="restore-file-input">从本地加载导出包 (<code>.json</code>)</label>
+              <input id="restore-file-input" type="file" class="file-input" accept=".json,application/json">
+            </div>
+            <div class="form-field">
+              <label class="control-label" for="restore-bundle-input">导出包 JSON 内容</label>
+              <textarea id="restore-bundle-input" class="code-textarea" rows="8" placeholder="选择本地 .export.json 文件，或直接粘贴导出包 JSON…"></textarea>
+            </div>
+            <div id="restore-bundle-preview" class="bundle-preview" hidden></div>
+            <div class="form-field">
+              <label class="control-label" for="restore-bindings-input">可选：恢复时重新绑定项目路径（每行 <code>project_id=绝对路径</code>，或 JSON 对象）</label>
+              <textarea id="restore-bindings-input" class="code-textarea" rows="3" placeholder="demo-a=C:\work\demo-a"></textarea>
+            </div>
+            <div class="form-actions">
+              <button id="restore-submit-btn" type="submit" class="btn btn-primary">恢复到目标空目录</button>
+            </div>
+          </form>
+          <div id="restore-result" class="status-box" aria-live="polite" hidden></div>
+        </section>
+      </div>
+
+      <section class="card registry-card">
+        <h2 class="section-title">已登记项目与目录别名</h2>
+        <p class="section-hint">
+          项目以稳定 <code>project_id</code> 与显式目录路径映射，同名目录不会自动合并。移动目录或新增工作树时可在此补充映射。
+        </p>
+        <div id="projects-list" class="projects-list"></div>
+        <form id="project-register-form" class="registry-form">
+          <div class="form-field">
+            <label class="control-label" for="project-id-input">项目 ID (<code>project_id</code>)</label>
+            <input id="project-id-input" type="text" class="text-input" placeholder="例如：demo-a" required autocomplete="off">
+          </div>
+          <div class="form-field">
+            <label class="control-label" for="project-name-input">显示名称（可选）</label>
+            <input id="project-name-input" type="text" class="text-input" placeholder="例如：Demo Project A" autocomplete="off">
+          </div>
+          <div class="form-field registry-paths-field">
+            <label class="control-label" for="project-paths-input">绑定目录路径（每行一条绝对路径）</label>
+            <textarea id="project-paths-input" class="code-textarea" rows="2" placeholder="C:\work\demo-a" required></textarea>
+          </div>
+          <div class="form-actions">
+            <button id="project-register-btn" type="submit" class="btn btn-secondary">登记 / 更新项目映射</button>
+          </div>
+        </form>
+        <div id="project-register-status" class="status-box" aria-live="polite" hidden></div>
+      </section>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Lethemnesis v0.1 · 本机只读打开，所有变更须经回环 POST + CSRF 令牌校验</span>
+  </footer>
+
+  <script src="/review.js" defer></script>
+</body>
+</html>
