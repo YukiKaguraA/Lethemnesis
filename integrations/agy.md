@@ -1,7 +1,7 @@
 # Antigravity (AGY) Binding & Integration Guide
 
-**Status:** Wave 2.1 verified on AGY CLI `1.6.1` (2026-12-23) with formal G1 modules (`provisional_providers: { read: false, brief: false, transfer: false }`) and an isolated temporary workspace plugin (`.agents/plugins/lethemnesis-test/`, synthetic identity `actor-b`, fresh temp `LETHEMNESIS_DATA_DIR`).\
-**Remaining Boundary:** AGY Desktop GUI MCP panel / chat UI and live `hooks.json` execution remain `未测` (hooks are deferred to v0.1.5). No real user AGY config (`~/.gemini/config/config.json`, `~/.gemini/config/mcp_config.json`) was modified; pre/post SHA-256 hashes matched identically.
+**Status:** Wave 2.1 live-verified on AGY CLI `1.6.1` (2026-12-23) against commit `404ce083095a13bc0a3dbc221e2cd19381ad7897` (clean tree) with formal G1 modules (`provisional_providers: { read: false, brief: false, transfer: false }`) and an isolated temporary 3-entry workspace plugin (`.agents/plugins/lethemnesis-test/`, synthetic identity `actor-b`, fresh temp `LETHEMNESIS_DATA_DIR`). Earlier full single-entry round-trip receipts remain in Section 7 below.\
+**Remaining Boundary:** AGY Desktop GUI MCP panel / chat UI, manual owner browser click on the rendered review page, and live `hooks.json` execution remain `未测` (hooks are deferred to v0.1.5). No real user AGY config (`~/.gemini/config/config.json`, `~/.gemini/config/mcp_config.json`) was modified; pre/post SHA-256 hashes matched identically.
 
 > All paths, identities, project IDs, and configuration examples in this document are synthetic. Do **not** point test registrations at a real memory store or modify production user configuration during testing.
 
@@ -25,7 +25,7 @@ To keep G3 acceptance transparent, this guide strictly separates what is **verif
 Key AGY MCP facts (combining `agy-customizations` docs and live `agy.exe 1.6.1` observations):
 
 - **Transport**: Antigravity supports local **Stdio** (`command`, `args`, `env`) and remote **Streamable HTTP** (`url`). Lethemnesis v0.1 uses **Stdio** only.
-- **Plugin tool naming & 64-char limit**: `agy plugin validate` enforces a 64-character ceiling on fully qualified tool names (`mcp_<pluginName>_<serverName>_<toolName>`). Pairing plugin directory/name `lethemnesis-test` with a short server key (`lm`) keeps the prefix at 25 characters (`mcp_lethemnesis-test_lm_`) and passes `agy plugin validate --strict` with zero warnings. Live AGY CLI routes calls through `call_mcp_tool` with `ServerName: "lethemnesis-test_lm"` and `ToolName` in `{brief, get, propose, search}`.
+- **Plugin tool naming & 64-char limit**: `agy plugin validate` enforces a 64-character ceiling on fully qualified tool names (`mcp_<pluginName>_<serverName>_<toolName>`), and `--strict` additionally warns when the prefix `mcp_<pluginName>_<serverName>_` exceeds 32 characters (e.g., `lm_unpinned` under `lethemnesis-test` produces a 33-character prefix warning, whereas `lm`, `lm_pinned`, `lm_unpin`, and `lm_shared` stay at 25–31 characters and pass `agy plugin validate --strict` with zero warnings). Live AGY CLI routes calls through `call_mcp_tool` with `ServerName: "<pluginName>_<serverName>"` and `ToolName` in `{brief, get, propose, search}`.
 - **Observed child `cwd` for workspace plugins**: Live `agy.exe 1.6.1` spawns a workspace plugin's stdio MCP server with `cwd` set to the **plugin directory** (`<workspace>/.agents/plugins/<plugin-name>`), **not** the workspace root. Always pass `LETHEMNESIS_WORKSPACE_DIR` and/or `LETHEMNESIS_PROJECT_ID` explicitly in `env` rather than relying on inherited `cwd`.
 - **Zero-pollution workspace isolation**: Placing a temporary plugin under `<temp-workspace>/.agents/plugins/lethemnesis-test/` (with `<temp-workspace>` initialized as a Git root via `git init -q` so AGY's VCS walk stops at `<temp-workspace>`) and launching `agy --no-server` inside `<temp-workspace>` isolates discovery completely from `~/.gemini/config/config.json` and `~/.gemini/config/mcp_config.json`.
 - **Never hand-edit `config.json`**: Antigravity stores user settings, permission grants, and plugin enablement overrides in `~/.gemini/config/config.json`; manage permanent user plugins only via the AGY UI or `agy plugin` CLI.
@@ -288,6 +288,35 @@ Verified on Windows with Node.js `v26.4.0` from repository root (`LETHEMNESIS_TE
   5. Personal space ownership isolation & same-`actor_id` host switch (`actor-b` moving `agy` → `dsh`) with indistinguishable `{ "error": "unavailable" }` for other actors.
   6. Duplicate folder basename & unbound workspace isolation (`dir1/app` → `demo-a`, `dir2/app` → `demo-b`, unregistered `dir3/app`, `LETHEMNESIS_PROJECT_ID` pinning, scoped global `review_url`).
   7. Wave 2.1 strict default unpinned entry rejects `project` targets with `{ "error": "unbound" }` while keeping `global` and `personal` usable; explicit `LETHEMNESIS_ALLOW_UNPINNED_PROJECTS=1` permits registered projects by `project_id` with distinct per-project scoped `review_url`s while still returning `unbound` for unregistered projects.
+
+## Wave 2.1 AGY CLI Checkup on Commit `404ce08` — 2026-12-23
+
+**Result: passed on commit `404ce083095a13bc0a3dbc221e2cd19381ad7897`, the clean tree.** One isolated temporary workspace plugin (`<temp-root>/ws-a/.agents/plugins/lethemnesis-test/`, Git-rooted `ws-a`) declared three sibling stdio servers sharing one fresh temp data directory (`LETHEMNESIS_TEST_MODE=1`) and synthetic identity `actor-b` / `host agy` / `producer agent_direct`:
+
+| serverName (`ServerName`) | `LETHEMNESIS_INSTANCE` | Entry Binding |
+|---|---|---|
+| `lm_pinned` (`lethemnesis-test_lm_pinned`) | `agy-404ce08-pinned` | pinned: `LETHEMNESIS_WORKSPACE_DIR=<temp ws-a>` + `LETHEMNESIS_PROJECT_ID=demo-a` |
+| `lm_unpin` (`lethemnesis-test_lm_unpin`) | `agy-404ce08-unpinned` | no workspace/project env, no opt-in (key shortened from `lm_unpinned` so prefix `mcp_lethemnesis-test_lm_unpin_` is 30 chars and passes `--strict` with 0 warnings) |
+| `lm_shared` (`lethemnesis-test_lm_shared`) | `agy-404ce08-shared` | no workspace/project env + `LETHEMNESIS_ALLOW_UNPINNED_PROJECTS=1` |
+
+Two temp directories were registered in the temp store (`demo-a` → `<temp ws-a>`, `demo-b` → `<temp ws-b>`). `agy plugin validate <plugin-dir> --strict --json` exited `0` (`components.mcpServers: 3`, `0` errors, `0` warnings; 1 optional `note` for generic logo). Pre-launch `probeDaemon` was `null` (lazy startup). One persistent `agy.exe 1.6.1` (`--no-server --dangerously-skip-permissions --disable-slash-commands --model gemini-4-hydrogen-low --input-format stream-json --output-format stream-json`, `cwd = <temp ws-a>`) session executed 8 deterministic turns:
+
+| Step | Observed |
+|---|---|
+| Tool discovery | All 3 servers (`lethemnesis-test_lm_pinned`, `lethemnesis-test_lm_unpin`, `lethemnesis-test_lm_shared`) exposed strictly 4 tools: `brief`, `get`, `propose`, `search`; zero approval tools. |
+| Strict default (`lm_unpin`) | `brief(project demo-a)` → `{"error":"unbound"}`; `brief(global)` & `brief(personal)` → `{"lines":[],"text":""}`. |
+| Pinned entry (`lm_pinned`) | `brief(project demo-a)` → `{"lines":[],"text":""}`; `brief(project demo-b)` → `{"error":"unbound"}`. |
+| Opt-in entry (`lm_shared`) | `brief(project demo-a)` → empty; `brief(project demo-b)` → empty; `brief(project demo-c)` → `{"error":"unbound"}`. |
+| Initial shared daemon `/health` | Single daemon `pid 41168`, port `3563`; HTTP `200`, `schema_version: "0.1"`, `provisional_providers: {"read":false,"brief":false,"transfer":false}`. |
+| Scoped link A (`lm_pinned`, `demo-a`, `decision/planned`, op `agy-404ce08-op-a-01`) | `{"status":"pending","id":"P1","candidate_rev":1,"reasons":["decision_change"],"review_url":"http://127.0.0.1:3563/?space=project&project_id=demo-a&proposal=P1"}`. |
+| Scoped link B (`lm_shared`, `demo-b`, `decision/planned`, op `agy-404ce08-op-b-01`) | `{"status":"pending","id":"P1","candidate_rev":1,"reasons":["decision_change"],"review_url":"http://127.0.0.1:3563/?space=project&project_id=demo-b&proposal=P1"}` (`a.review_url !== b.review_url`). |
+| Low-risk write & readback (`lm_pinned`, `demo-a`, `observation/tested`, op `agy-404ce08-op-obs-01`) | `propose` → `{"status":"recorded","id":"R1","rev":1,"reasons":[]}`; `get("R1")` → `actor_id:"actor-b"`, `host:"agy"`, `instance:"agy-404ce08-pinned"`, `source_status:"unverifiable"`, `source_warning:"外部来源尚未核验"`. |
+| Forged caller identity (`lm_pinned`, op `agy-404ce08-op-forged-01`, extra `"actor_id":"actor-fake"`) | Normal tool result `{"status":"needs_input","reasons":[],"message":"Forbidden caller-supplied field(s): actor_id"}` (zero persisted writes). |
+| Personal write & sibling readback | `lm_pinned` wrote personal `episode` (`agy-404ce08-op-pers-01`) → `{"status":"recorded","id":"R1","rev":1,"reasons":[]}`; `lm_unpin` (same `actor-b`) called `get(personal, "R1")` and read it back (`firsthand:true`, `source_status:"unverifiable"`). |
+| Force-kill daemon (`pid 41168`, port `3563`) → replay A (`lm_pinned`) | First call: MCP error `{"error":"service_unavailable","saved":false,"message":"Memory daemon connection failed (fetch failed); retry to reconnect"}`; immediate next turn: auto-spawned new daemon `pid 37196`, port `5329` (`provisional_providers` all `false`), returned same `P1`, `candidate_rev: 1`, new live URL `http://127.0.0.1:5329/?space=project&project_id=demo-a&proposal=P1`. |
+| Replay B (`lm_shared`) after the same restart | First call cleared `lm_shared`'s stale daemon cache with `service_unavailable` (`saved: false`); immediate next turn converged on `pid 37196` / port `5329` and returned same `P1`, `candidate_rev: 1`, new live URL `http://127.0.0.1:5329/?space=project&project_id=demo-b&proposal=P1`. |
+| Post-restart state & persistence check | `GET /api/review/state` on port `5329` reported `pending_count: 2` (strictly `demo-a/P1` and `demo-b/P1`, zero duplicates); persisted `partitions/projects/demo-a.json` & `demo-b.json` `operations` receipts contained no persisted `review_url`. |
+| Clean teardown & config hygiene | `agy.exe` exited `0`; synthetic CLI conversation deleted via `agy conversations clean --yes <id>`; `stopDaemon` confirmed `probeDaemon === null`; temp root and driver removed (`0` leftover test daemons, `0` temp leftovers); protected real store absent (`False`); pre/post SHA-256 of `~/.gemini/config/config.json` (`F18F1324...7F3F9`) & `~/.gemini/config/mcp_config.json` (`5D29C2AC...084B365`) matched identically. |
 
 ### Still Unverified (Honest Remaining Boundary)
 

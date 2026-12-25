@@ -1,12 +1,13 @@
 # DSH Desktop binding & access
 
-**Status:** live-verified on DSH Desktop `0.3.0-rc.5` before Wave 2.1, latest run
-with the formal `core/read.ts`, `core/brief.ts` and `core/transfer.ts` modules
-(see "Formal-module DSH Desktop re-run" below). All runs used a temporary
-isolated entry with synthetic identity `actor-c`, a fresh temp data directory
-and a pinned temp workspace directory. Each test entry was removed and the
-profile restored afterward; no Lethemnesis server remains registered in the
-DSH profile.
+**Status:** live-verified on DSH Desktop `0.3.0-rc.5` against commit
+`404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). The latest
+run covers strict binding, per-partition review links and restart replay
+(see "Wave 2.1 DSH Desktop short test" below); earlier formal-module receipts
+remain below. All runs used temporary isolated entries with synthetic identity
+`actor-c`, a fresh temp data directory and pinned temp workspace directories.
+Each test entry was removed and the profile restored afterward; no
+Lethemnesis server remains registered in the DSH profile.
 
 Verified against the running host, not against another DSH version:
 
@@ -124,7 +125,8 @@ still worked.
 registered projects by ID on an unpinned entry. It never overrides a pin.
 Keep the DSH example pinned. The historical stdio probe below records the
 earlier behavior. Wave 2.1 also scopes project review links by `space`,
-`project_id` and `proposal`.
+`project_id` and `proposal`. The live Desktop verification of this policy is
+in "Wave 2.1 DSH Desktop short test" below.
 
 ## Operation
 
@@ -236,13 +238,41 @@ SHA-256 prefixes: the eight files listed above are unchanged, plus
 | Binding-policy probe: direct stdio client → `mcp/stdio.ts` with **no** `LETHEMNESIS_WORKSPACE_DIR`/`LETHEMNESIS_PROJECT_ID` | `brief(project demo-a)` succeeded with the R2 L0 line; `search(project demo-a,"DSH")` returned R2 and R1 under the pre-Wave 2.1 default |
 | Restore | test row removed; HMR unloaded it (Config entries for the server plugin = 0, no test tools/processes); profile text equals the pre-test backup; daemon shut down via the loopback shutdown endpoint |
 
+## Wave 2.1 DSH Desktop short test — 2026-12-23 (local)
+
+**Result: passed on commit `404ce083095a13bc0a3dbc221e2cd19381ad7897`, the
+clean tree.** Three temporary sibling rows shared one fresh temp data directory
+and synthetic identity `actor-c` / `host dsh` / `producer agent_direct`
+(instance suffix `pinned`, `unpinned`, `shared`):
+
+| serverName | entry binding |
+|---|---|
+| `lethemnesis_test` | pinned: `LETHEMNESIS_WORKSPACE_DIR=<temp workspace demo-a>` |
+| `lethemnesis_unpinned_test` | no workspace/project env, no opt-in |
+| `lethemnesis_shared_test` | no workspace/project env + `LETHEMNESIS_ALLOW_UNPINNED_PROJECTS=1` |
+
+Two temp directories were registered through the review API as `demo-a` and
+`demo-b`. DSH HMR loaded all three rows without a Host restart; each exposed
+its four `mcp__<serverName>__brief|search|get|propose` tools.
+
+| Step | Observed |
+|---|---|
+| Strict default: unpinned entry → `brief(project demo-a)` (registered) | `{"error":"unbound"}` |
+| Same unpinned entry: `brief(global)`, `brief(personal)` | both `{"lines":[],"text":""}` |
+| Pinned entry: `brief(project demo-a)` / `brief(project demo-b)` | `{"lines":[],"text":""}` / `{"error":"unbound"}` |
+| Opt-in entry: `brief(project demo-a)` / `demo-b` / `demo-c` | empty / empty / `{"error":"unbound"}` |
+| Scoped link A: pinned entry, `demo-a`, high-risk `decision`, op `dsh-wave21-20261223-op-a-01` | `{"status":"pending","id":"P1","candidate_rev":1,"reasons":["decision_change"],"review_url":"http://127.0.0.1:4540/?space=project&project_id=demo-a&proposal=P1"}` |
+| Scoped link B: opt-in entry, `demo-b`, high-risk `decision`, op `dsh-wave21-20261223-op-b-01` | `{"status":"pending","id":"P1","candidate_rev":1,"reasons":["decision_change"],"review_url":"http://127.0.0.1:4540/?space=project&project_id=demo-b&proposal=P1"}` |
+| Kill daemon (pid 32224, port 4540) → replay A | first call: Error `{"error":"service_unavailable","saved":false,"message":"Memory daemon connection failed (fetch failed); retry to reconnect"}`; immediate next call: same `P1`, `candidate_rev:1`, new `review_url":"http://127.0.0.1:9569/?space=project&project_id=demo-a&proposal=P1"` |
+| Replay B after the same restart | same `P1`, new `review_url":"http://127.0.0.1:9569/?space=project&project_id=demo-b&proposal=P1"` |
+| Restart verification | new daemon pid 13376, port 9569, new instance id; `/health` still `provisional_providers: {"read":false,"brief":false,"transfer":false}`; `/api/review/state` has exactly two pending items, both `P1`, one in each project, no duplicate |
+| Restore | all three test rows removed; HMR unloaded them (Config entries 0, no test tools/processes); profile text equals the pre-test backup; daemon shut down via loopback shutdown endpoint |
+
 ### Remaining boundary
 
-- Real AGY and Codex hosts, and the same actor across different hosts — G2
-  (Codex and AGY integration owners), not part of this DSH run.
-- A manual owner click on the rendered review page (this run used the same
+- Real AGY and Codex hosts, and the same actor across different hosts — not
+  part of this DSH run.
+- A human click on the rendered review page (the runs used the same loopback
   security API the page uses).
 - Task-end, pre-compaction and Stop hook triggers — not in the v0.1 contract;
   deferred to v0.1.5 and untested.
-- The Wave 2.1 default binding policy and scoped links have separate adapter
-  tests. Recheck them in DSH Desktop when verifying this host on Wave 2.1.

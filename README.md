@@ -2,7 +2,7 @@
 
 Local-first, model-agnostic long-term memory core for one or more AI agents.
 
-Lethemnesis separates **shared engineering facts** (single source of truth with provenance, revisions, and human review for high-risk changes) from **independent per-actor experiences** (`global` / `project` / `personal` spaces). It runs locally over UTF-8 JSON originals with rebuildable search indexes, thin stdio MCP adapters, and a loopback-only review page — with zero external model calls required in v0.1.
+Lethemnesis separates **shared engineering facts** (single source of truth with provenance, revisions, and human review for high-risk changes) from **independent per-actor experiences** (`global` / `project` / `personal` spaces). It runs locally over UTF-8 JSON originals with direct record search, thin stdio MCP adapters, and a loopback-only review page. The core requires no external model calls in v0.1.
 
 Chat frontends, task dispatchers, swarms, and cross-device orchestration are out of scope and belong in separate higher-level projects consuming this core.
 
@@ -20,7 +20,9 @@ npm run typecheck
 npm test
 ```
 
-## Planned v0.1 Layout
+The [v0.1.0 acceptance summary](docs/acceptance.md) documents the seven synthetic checks on implementation commit `404ce08`. The release tag adds documentation and synthetic evidence only.
+
+## v0.1 Layout
 
 - `docs/contract.md` — Locked MCP tool contract, data model, risk routing, and error semantics.
 - `examples/handoff.json` — Synthetic multi-agent handoff fixture.

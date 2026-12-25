@@ -1,0 +1,591 @@
+{
+  "version": "404ce083095a13bc0a3dbc221e2cd19381ad7897",
+  "kind": "synthetic subset",
+  "T01_T03": [
+    {
+      "trace": {
+        "project": "lake-42",
+        "roles": [
+          "codex",
+          "agy",
+          "dsh"
+        ],
+        "before": "[project/R1 decision/planned] import.default 默认导入 A",
+        "after": "[project/R1 decision/planned] import.default 默认导入 B",
+        "recent_before": [
+          [
+            "R2",
+            1,
+            "tested"
+          ],
+          [
+            "R1",
+            1,
+            "planned"
+          ]
+        ],
+        "recent_after": [
+          [
+            "R2",
+            1,
+            "tested"
+          ],
+          [
+            "R1",
+            2,
+            "planned"
+          ]
+        ],
+        "test": {
+          "author": "actor-b",
+          "host": "agy",
+          "build": "42",
+          "rep": "R-42",
+          "next": "核对生产部署与实际验收依据"
+        },
+        "production_evidence": 0,
+        "acceptance_evidence": 0
+      },
+      "trail": {
+        "project": "lake-42",
+        "old": [
+          "superseded",
+          "合成验收依据 base-42",
+          "独立合成规范替代，保留旧版依据"
+        ],
+        "current": [
+          "confirmed",
+          2,
+          "合成验收依据 adopt-42"
+        ],
+        "replay_same_receipt": true,
+        "stale": [
+          "proposal_already_resolved",
+          "stale_target_rev",
+          "revision_mismatch",
+          "formal_conclusion_exists"
+        ],
+        "unchanged": true,
+        "withdrawn": {
+          "latest": "unavailable",
+          "active": 0,
+          "rev1": "superseded",
+          "A_returned": false
+        }
+      }
+    },
+    {
+      "trace": {
+        "project": "iris-68",
+        "roles": [
+          "agy",
+          "dsh",
+          "codex"
+        ],
+        "before": "[project/R1 decision/planned] tile.projection 瓦片采用平面投影",
+        "after": "[project/R1 decision/planned] tile.projection 瓦片改用等积投影",
+        "recent_before": [
+          [
+            "R2",
+            1,
+            "tested"
+          ],
+          [
+            "R1",
+            1,
+            "planned"
+          ]
+        ],
+        "recent_after": [
+          [
+            "R2",
+            1,
+            "tested"
+          ],
+          [
+            "R1",
+            2,
+            "planned"
+          ]
+        ],
+        "test": {
+          "author": "actor-c",
+          "host": "dsh",
+          "build": "68",
+          "rep": "R-68",
+          "next": "核对生产部署与实际验收依据"
+        },
+        "production_evidence": 0,
+        "acceptance_evidence": 0
+      },
+      "trail": {
+        "project": "iris-68",
+        "old": [
+          "superseded",
+          "合成验收依据 base-68",
+          "独立合成规范替代，保留旧版依据"
+        ],
+        "current": [
+          "confirmed",
+          2,
+          "合成验收依据 adopt-68"
+        ],
+        "replay_same_receipt": true,
+        "stale": [
+          "proposal_already_resolved",
+          "stale_target_rev",
+          "revision_mismatch",
+          "formal_conclusion_exists"
+        ],
+        "unchanged": true
+      }
+    },
+    {
+      "trace": {
+        "project": "ember-91",
+        "roles": [
+          "dsh",
+          "codex",
+          "agy"
+        ],
+        "before": "[project/R1 decision/planned] trace.codec 日志使用短编号",
+        "after": "[project/R1 decision/planned] trace.codec 日志改用复合编号",
+        "recent_before": [
+          [
+            "R2",
+            1,
+            "tested"
+          ],
+          [
+            "R1",
+            1,
+            "planned"
+          ]
+        ],
+        "recent_after": [
+          [
+            "R2",
+            1,
+            "tested"
+          ],
+          [
+            "R1",
+            2,
+            "planned"
+          ]
+        ],
+        "test": {
+          "author": "actor-a",
+          "host": "codex",
+          "build": "91",
+          "rep": "R-91",
+          "next": "核对生产部署与实际验收依据"
+        },
+        "production_evidence": 0,
+        "acceptance_evidence": 0
+      },
+      "trail": {
+        "project": "ember-91",
+        "old": [
+          "superseded",
+          "合成验收依据 base-91",
+          "独立合成规范替代，保留旧版依据"
+        ],
+        "current": [
+          "confirmed",
+          2,
+          "合成验收依据 adopt-91"
+        ],
+        "replay_same_receipt": true,
+        "stale": [
+          "proposal_already_resolved",
+          "stale_target_rev",
+          "revision_mismatch",
+          "formal_conclusion_exists"
+        ],
+        "unchanged": true
+      }
+    }
+  ],
+  "T02": {
+    "same_basename": true,
+    "ids": [
+      "twin-s",
+      "twin-n"
+    ],
+    "same_partition_local_id": "R1",
+    "mismatched_binding": [
+      "unbound",
+      "unbound",
+      "unbound"
+    ],
+    "previous_path": [
+      "unbound",
+      "unbound",
+      "unbound"
+    ],
+    "unknown": [
+      "unbound",
+      "unbound",
+      "unbound"
+    ],
+    "unknown_write": "unbound",
+    "renamed_id": "twin-s",
+    "foreign_private": "unavailable",
+    "personal_search_other": 0,
+    "same_identity_new_host": true,
+    "source_host": "agy",
+    "shared_discloses_link": false
+  },
+  "T04": {
+    "fixture": true,
+    "tools": [
+      "brief",
+      "get",
+      "propose",
+      "search"
+    ],
+    "requests": [
+      [
+        "recorded",
+        "R1",
+        1
+      ],
+      [
+        "recorded",
+        "R2",
+        1
+      ],
+      [
+        "recorded",
+        "R3",
+        1
+      ],
+      [
+        "pending",
+        "P1",
+        1
+      ],
+      [
+        "pending",
+        "P1",
+        1
+      ]
+    ],
+    "distinct_review_links": true,
+    "pre": {
+      "normal": 3,
+      "pending": 2
+    },
+    "post": {
+      "accepted": {
+        "id": "R4",
+        "rev": 1
+      },
+      "rejected": "rejected",
+      "pending": 0
+    },
+    "retry_before_after": true,
+    "replayed_receipt_status": "pending for original pending request",
+    "repeat_of_rejected": "duplicate",
+    "forced_status": "needs_input"
+  },
+  "T07": {
+    "hypothesis": [
+      [
+        "recorded",
+        "R1",
+        1
+      ],
+      [
+        "duplicate",
+        "R1",
+        1
+      ],
+      [
+        "duplicate",
+        "R1",
+        1
+      ]
+    ],
+    "contributors": 3,
+    "inference_roots": [
+      "unverified-1"
+    ],
+    "measured": [
+      "bench-unique-2"
+    ],
+    "remains_uncertain": true,
+    "confirmed": 0
+  },
+  "T14": {
+    "statuses": [
+      [
+        "P1",
+        "approved"
+      ],
+      [
+        "P2",
+        "approved"
+      ],
+      [
+        "P3",
+        "pending"
+      ],
+      [
+        "P4",
+        "approved"
+      ],
+      [
+        "P5",
+        "approved"
+      ],
+      [
+        "P6",
+        "rejected"
+      ],
+      [
+        "P7",
+        "pending"
+      ]
+    ],
+    "scopes": {
+      "global": false,
+      "project_ids": [
+        "lake-42"
+      ],
+      "personal_actor_ids": []
+    },
+    "exportCount": {
+      "records": 4,
+      "proposals": 7,
+      "operations": 8
+    },
+    "denied": [
+      [
+        "unbound",
+        "unbound",
+        "unbound"
+      ],
+      [
+        "unbound",
+        "unbound",
+        "unbound"
+      ],
+      [
+        "unbound",
+        "unbound",
+        "unbound"
+      ]
+    ],
+    "nonempty": "HTTP 409",
+    "review": {
+      "pending_count": 2,
+      "history_count": 5
+    },
+    "rounds": [
+      {
+        "brief": "[project/R3 decision/planned] safe.filter 保留空白行",
+        "measured_id": "R2",
+        "history": {
+          "pending_count": 2,
+          "history_count": 5
+        },
+        "withdrawn_unavailable": true,
+        "previous_still_historical": "superseded",
+        "private_absent": true,
+        "replay_receipts": [
+          [
+            "P1",
+            "pending"
+          ],
+          [
+            "P7",
+            "pending"
+          ],
+          [
+            "P6",
+            "pending"
+          ]
+        ],
+        "urls_live": true,
+        "stale": "record_already_withdrawn",
+        "partition_match": true
+      },
+      {
+        "brief": "[project/R3 decision/planned] safe.filter 保留空白行",
+        "measured_id": "R2",
+        "history": {
+          "pending_count": 2,
+          "history_count": 5
+        },
+        "withdrawn_unavailable": true,
+        "previous_still_historical": "superseded",
+        "private_absent": true,
+        "replay_receipts": [
+          [
+            "P1",
+            "pending"
+          ],
+          [
+            "P7",
+            "pending"
+          ],
+          [
+            "P6",
+            "pending"
+          ]
+        ],
+        "urls_live": true,
+        "stale": "record_already_withdrawn",
+        "partition_match": true
+      }
+    ]
+  },
+  "T15": {
+    "positive_assertions": 15,
+    "without_evidence_hits": 0,
+    "missing_record": "unavailable",
+    "file_verifier_in_test": [
+      "available",
+      "unverifiable"
+    ],
+    "default_stdio": [
+      "unverifiable",
+      "unverifiable"
+    ],
+    "warning": "外部来源尚未核验",
+    "observation_remains": true,
+    "sets": [
+      {
+        "token": "run_42.stage",
+        "queries": 5,
+        "noise": 4
+      },
+      {
+        "token": "127.0.0.1",
+        "queries": 5,
+        "noise": 4
+      },
+      {
+        "token": "mcp-tool_v.5",
+        "queries": 5,
+        "noise": 4
+      }
+    ]
+  },
+  "budget": {
+    "codepoints": 500,
+    "lines": [
+      100,
+      199,
+      199
+    ],
+    "identity": 100,
+    "preferences": 1,
+    "decisions": 2,
+    "added_progress": 100,
+    "identical": true,
+    "global_lines": 1,
+    "recent": [
+      "R102@1",
+      "R2@1",
+      "R1@1"
+    ],
+    "latest": "普通记录序号 100"
+  },
+  "native": {
+    "desktop": [
+      "brief",
+      "search",
+      "get",
+      "propose",
+      "get",
+      "brief"
+    ],
+    "reported": false,
+    "proposal": [
+      {
+        "status": "pending",
+        "id": "P2",
+        "candidate_rev": 1,
+        "reasons": [
+          "decision_change",
+          "formal_revision"
+        ]
+      },
+      {
+        "status": "pending",
+        "id": "P2",
+        "candidate_rev": 1,
+        "reasons": [
+          "decision_change",
+          "formal_revision"
+        ]
+      }
+    ],
+    "cli": [
+      [
+        "brief",
+        "read"
+      ],
+      [
+        "search",
+        "read"
+      ],
+      [
+        "get",
+        "R1"
+      ],
+      [
+        "get",
+        "R1"
+      ],
+      [
+        "get",
+        "R2"
+      ],
+      [
+        "propose",
+        "needs_input"
+      ],
+      [
+        "propose",
+        "recorded"
+      ],
+      [
+        "get",
+        "R3"
+      ]
+    ],
+    "returned": [
+      [
+        "R2",
+        1,
+        "dsh"
+      ],
+      [
+        "R1",
+        2,
+        "codex"
+      ],
+      [
+        "R1",
+        1,
+        "test-harness"
+      ],
+      [
+        "R3",
+        1,
+        "agy"
+      ]
+    ],
+    "after_restart": {
+      "status": "recorded",
+      "id": "R2",
+      "rev": 1,
+      "reasons": []
+    },
+    "unchanged": true
+  }
+}

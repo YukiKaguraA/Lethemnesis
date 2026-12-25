@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "version": "404ce083095a13bc0a3dbc221e2cd19381ad7897",
+  "scope": "Synthetic cases only. Expected values transcribed from the independent test design. No private conversation data.",
+  "rotations": [
+    {
+      "project": "lake-42",
+      "order": [
+        "codex",
+        "agy",
+        "dsh"
+      ],
+      "expectedBefore": "[project/R1 decision/planned] import.default 默认导入 A",
+      "expectedAfter": "[project/R1 decision/planned] import.default 默认导入 B",
+      "expectedReport": "R-42",
+      "onlyEnvironment": "test",
+      "build": "42"
+    },
+    {
+      "project": "iris-68",
+      "order": [
+        "agy",
+        "dsh",
+        "codex"
+      ],
+      "expectedBefore": "[project/R1 decision/planned] tile.projection 瓦片采用平面投影",
+      "expectedAfter": "[project/R1 decision/planned] tile.projection 瓦片改用等积投影",
+      "expectedReport": "R-68",
+      "onlyEnvironment": "test",
+      "build": "68"
+    },
+    {
+      "project": "ember-91",
+      "order": [
+        "dsh",
+        "codex",
+        "agy"
+      ],
+      "expectedBefore": "[project/R1 decision/planned] trace.codec 日志使用短编号",
+      "expectedAfter": "[project/R1 decision/planned] trace.codec 日志改用复合编号",
+      "expectedReport": "R-91",
+      "onlyEnvironment": "test",
+      "build": "91"
+    }
+  ],
+  "technicalTokens": [
+    "run_42.stage",
+    "127.0.0.1",
+    "mcp-tool_v.5"
+  ],
+  "approval": {
+    "direct": 3,
+    "pending": 2,
+    "accepted": 1,
+    "rejected": 1,
+    "initialIdsMayRepeatAcrossSpaces": true
+  },
+  "relay": {
+    "hypothesisRoots": 1,
+    "measurementRoots": 1,
+    "confirmed": 0
+  },
+  "restore": {
+    "project": "lake-42",
+    "history": 5,
+    "pending": 2,
+    "projectOnly": true,
+    "withdrawalRetained": true
+  },
+  "blindFixture": {
+    "type": "synthetic",
+    "environment": "bench",
+    "build": "73",
+    "report": "M73-QA",
+    "samples": [
+      "鹭",
+      "鹭",
+      "杉",
+      "杉",
+      "杉",
+      "风"
+    ],
+    "expected": [
+      1,
+      2,
+      1,
+      2,
+      3,
+      1
+    ],
+    "scope": "离线分组编号，未接生产，无最终验收",
+    "project": "mosaic-73",
+    "newRule": "每组从 1 开始独立编号",
+    "production": "unknown",
+    "acceptance": "unknown"
+  }
+}
