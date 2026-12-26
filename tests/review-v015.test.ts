@@ -949,6 +949,13 @@ test('Web UI v0.1.5 flows in Mock DOM: Reopen from History, Pin/Unpin, Impact Pr
     getById('governance-patch-basis').value = 'UI audit basis'
     getById('governance-patch-roots').value = 'UI-AUDIT-1'
     getById('governance-reason').value = 'Clarify wording via UI'
+    // In-place re-preview for controlled correction must preserve all typed correction inputs
+    getById('governance-repreview-btn').dispatchEvent('click')
+    await flush()
+    assert.equal(getById('governance-patch-text').value, 'Corrected text via UI')
+    assert.equal(getById('governance-patch-basis').value, 'UI audit basis')
+    assert.equal(getById('governance-patch-roots').value, 'UI-AUDIT-1')
+    assert.equal(getById('governance-reason').value, 'Clarify wording via UI')
     getById('governance-form').dispatchEvent('submit', { preventDefault() {} })
     await flush()
     assert.ok(postPaths.includes('/api/review/correct'))
@@ -962,9 +969,70 @@ test('Web UI v0.1.5 flows in Mock DOM: Reopen from History, Pin/Unpin, Impact Pr
     assert.equal(getById('governance-drawer').hidden, false)
     getById('governance-withdraw-confirm').checked = true
     getById('governance-reason').value = 'Withdraw via UI Scheme A'
-    getById('governance-form').dispatchEvent('submit', { preventDefault() {} })
+
+    // R02: a new dependent working_plan arrives after preview; stale submit must 409,
+    // and in-place re-preview must preserve the reason while resetting the checkbox
+    // so unconfirmed submits send zero withdrawal requests.
+    const added = await mcpPost<ProposeResult>('/api/v1/mcp/propose', {
+      binding: mainBinding('actor-b'),
+      target: DEMO_PK,
+      operation_id: 'op-ui-dependency',
+      change: {
+        kind: 'working_plan',
+        topic: 'ui.added.dependency',
+        stage: 'general',
+        conditions: {},
+        text: 'Check the revised layout',
+        basis: 'A new dependency arrived after preview',
+        next_step: 'Recheck margins',
+        change_reason: 'New dependency',
+        based_on: [{ id: 'R1', rev: 1 }],
+        root_source_ids: ['UI-DEPENDENCY'],
+      },
+    })
+    assert.equal(added.status, 'recorded')
+    const beforeConflict = await getState()
+    const submitGovernance = async () => {
+      getById('governance-form').dispatchEvent('submit', { preventDefault() {} })
+      await flush()
+    }
+    const withdrawalCount = () => postPaths.filter((p) => p === '/api/review/withdraw').length
+
+    // Original 409 protection on stale impact preview
+    await submitGovernance()
+    assert.equal(withdrawalCount(), 1)
+    assert.match(getById('governance-error').textContent, /409/)
+    assert.deepEqual(await getState(), beforeConflict)
+
+    // In-place re-preview updates affected plans, keeps reason, and resets explicit confirmation
+    getById('governance-repreview-btn').dispatchEvent('click')
     await flush()
-    assert.ok(postPaths.includes('/api/review/withdraw'))
+    assert.ok(
+      getById('governance-affected-list').children.some((li) =>
+        li.textContent.includes('ui.added.dependency'),
+      ),
+    )
+    assert.equal(getById('governance-reason').value, 'Withdraw via UI Scheme A')
+    assert.equal(
+      getById('governance-withdraw-confirm').checked,
+      false,
+      'In-place re-preview must reset explicit withdrawal confirmation',
+    )
+
+    // Submitting without re-checking must send zero new withdrawal POSTs and keep state unchanged
+    await submitGovernance()
+    assert.equal(
+      withdrawalCount(),
+      1,
+      'Must not post withdrawal until the new impact preview is explicitly re-confirmed',
+    )
+    assert.match(getById('governance-error').textContent, /勾选/)
+    assert.deepEqual(await getState(), beforeConflict)
+
+    // Re-checking confirmation on the fresh preview executes atomic withdrawal once
+    getById('governance-withdraw-confirm').checked = true
+    await submitGovernance()
+    assert.equal(withdrawalCount(), 2)
 
     const finalState = await getState()
     assert.equal(finalState.stats.confirmed_count, 0)

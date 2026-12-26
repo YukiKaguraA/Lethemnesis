@@ -2576,9 +2576,12 @@
         els.governancePatchText.value = target.text || ''
         els.governancePatchBasis.value = ''
         els.governancePatchRoots.value = ''
-      } else {
-        els.governanceWithdrawConfirm.checked = false
       }
+    }
+    // Always require fresh explicit confirmation for the rendered withdrawal impact preview,
+    // even when preserving the typed reason across in-place re-preview.
+    if (!isCorrect) {
+      els.governanceWithdrawConfirm.checked = false
     }
 
     showGovernanceError('')
