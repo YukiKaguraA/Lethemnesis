@@ -16,7 +16,8 @@ import type { FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { SCHEMA_VERSION } from '../core/types.ts'
+import { LEGACY_SCHEMA_VERSIONS, SCHEMA_VERSION } from '../core/types.ts'
+import type { SupportedSchemaVersion } from '../core/types.ts'
 import { isPlainObject } from '../core/policy.ts'
 import {
   DATA_DIR_ENV_VAR,
@@ -110,7 +111,7 @@ interface HealthResponse {
   readonly data_dir: string
 }
 
-const DEFAULT_STARTUP_TIMEOUT_MS = 15_000
+const DEFAULT_STARTUP_TIMEOUT_MS = 30_000
 const DEFAULT_POLL_INTERVAL_MS = 60
 const DEFAULT_PROBE_TIMEOUT_MS = 1_500
 const DEFAULT_STOP_TIMEOUT_MS = 5_000
@@ -166,9 +167,20 @@ export function getRuntimePaths(
   }
 }
 
-function parseDaemonMetadata(raw: unknown): DaemonMetadata | null {
+interface ParsedDaemonMetadataFile {
+  readonly file_schema_version: SupportedSchemaVersion
+  readonly meta: DaemonMetadata
+}
+
+function parseDaemonMetadata(raw: unknown): ParsedDaemonMetadataFile | null {
   if (!isPlainObject(raw)) return null
-  if (raw['schema_version'] !== SCHEMA_VERSION) return null
+  const rawVersion = raw['schema_version']
+  if (
+    rawVersion !== SCHEMA_VERSION &&
+    !(LEGACY_SCHEMA_VERSIONS as readonly string[]).includes(String(rawVersion))
+  ) {
+    return null
+  }
   if (raw['host'] !== '127.0.0.1') return null
   if (typeof raw['pid'] !== 'number' || !Number.isInteger(raw['pid']) || raw['pid'] <= 0) {
     return null
@@ -187,14 +199,17 @@ function parseDaemonMetadata(raw: unknown): DaemonMetadata | null {
   if (typeof raw['started_at'] !== 'string' || raw['started_at'].length === 0) return null
 
   return {
-    schema_version: SCHEMA_VERSION,
-    pid: raw['pid'],
-    port: raw['port'],
-    host: '127.0.0.1',
-    instance_id: raw['instance_id'],
-    api_token: raw['api_token'],
-    data_dir: raw['data_dir'],
-    started_at: raw['started_at'],
+    file_schema_version: rawVersion as SupportedSchemaVersion,
+    meta: {
+      schema_version: SCHEMA_VERSION,
+      pid: raw['pid'],
+      port: raw['port'],
+      host: '127.0.0.1',
+      instance_id: raw['instance_id'],
+      api_token: raw['api_token'],
+      data_dir: raw['data_dir'],
+      started_at: raw['started_at'],
+    },
   }
 }
 
@@ -202,7 +217,11 @@ async function readDaemonMetadataFile(
   daemonFile: string,
 ): Promise<
   | { readonly status: 'missing' }
-  | { readonly status: 'valid'; readonly meta: DaemonMetadata }
+  | {
+      readonly status: 'valid'
+      readonly fileSchemaVersion: SupportedSchemaVersion
+      readonly meta: DaemonMetadata
+    }
   | { readonly status: 'invalid' }
 > {
   let raw: string
@@ -214,8 +233,14 @@ async function readDaemonMetadataFile(
   }
   try {
     const parsed: unknown = JSON.parse(raw)
-    const meta = parseDaemonMetadata(parsed)
-    return meta ? { status: 'valid', meta } : { status: 'invalid' }
+    const result = parseDaemonMetadata(parsed)
+    return result
+      ? {
+          status: 'valid',
+          fileSchemaVersion: result.file_schema_version,
+          meta: result.meta,
+        }
+      : { status: 'invalid' }
   } catch {
     return { status: 'invalid' }
   }
@@ -267,6 +292,7 @@ export async function probeDaemon(
   const paths = getRuntimePaths(safeDir, options)
   const fileState = await readDaemonMetadataFile(paths.daemonFile)
   if (fileState.status !== 'valid') return null
+  if (fileState.fileSchemaVersion !== SCHEMA_VERSION) return null
 
   const meta = fileState.meta
   if (normalizeDirMatch(meta.data_dir) !== normalizeDirMatch(safeDir)) {
@@ -280,8 +306,9 @@ export async function probeDaemon(
   )
   if (!health) return null
 
-  // Verify BOTH instance_id AND normalized data_dir (never PID alone).
+  // Verify instance_id, pid, exact live schema_version, AND normalized data_dir (never PID alone).
   if (
+    health.schema_version !== SCHEMA_VERSION ||
     health.instance_id !== meta.instance_id ||
     health.pid !== meta.pid ||
     normalizeDirMatch(health.data_dir) !== normalizeDirMatch(safeDir)
@@ -666,6 +693,20 @@ export async function ensureDaemon(
           await sleep(pollIntervalMs)
         }
 
+        const lastChanceProbe = await probeDaemon(safeDir, {
+          ...options,
+          timeoutMs: probeTimeoutMs,
+        })
+        if (lastChanceProbe) {
+          return lastChanceProbe
+        }
+        if (childExitedCode === null && child.pid !== undefined) {
+          try {
+            process.kill(child.pid)
+          } catch {
+            // Best-effort cleanup of half-started child on timeout.
+          }
+        }
         throw new Error(`Timed out waiting for daemon startup in ${safeDir}`)
       } finally {
         await releaseOwnedLock(paths.lockFile, lockToken)

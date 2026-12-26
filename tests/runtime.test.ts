@@ -130,7 +130,7 @@ test('3 concurrent ensureDaemon calls converge on 1 instance_id/pid with zero se
     assert.equal(health['ok'], true)
     assert.equal(health['instance_id'], c1.instance_id)
     assert.equal(health['pid'], c1.pid)
-    assert.equal(health['schema_version'], '0.1')
+    assert.equal(health['schema_version'], '0.1.5')
 
     // Verify daemon argv never contains api_token.
     const cmdLine = await readProcessCommandLine(c1.pid)
@@ -1582,5 +1582,65 @@ test('Wave 2.1: enriched single/batch review results and live review_url hydrati
     await srv.close()
     await rm(dataDir, { recursive: true, force: true })
     await rm(restoredDir, { recursive: true, force: true })
+  }
+})
+
+test('D04 (daemon): probeDaemon refuses live mismatched schema_version daemon and ensureDaemon refuses to spawn second writer while old PID is alive', async () => {
+  const dataDir = await makeTempDataDir('lethemnesis-rt-vermismatch-')
+  const fakeLegacyServer = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(
+        JSON.stringify({
+          ok: true,
+          instance_id: 'legacy-v01-live',
+          pid: process.pid,
+          schema_version: '0.1',
+          data_dir: dataDir,
+        }),
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    fakeLegacyServer.once('error', reject)
+    fakeLegacyServer.listen(0, '127.0.0.1', () => resolve())
+  })
+
+  try {
+    const addr = fakeLegacyServer.address()
+    assert.ok(addr && typeof addr === 'object')
+    const paths = getRuntimePaths(dataDir)
+    await mkdir(paths.runtimeDir, { recursive: true })
+    await writeFile(
+      paths.daemonFile,
+      JSON.stringify({
+        schema_version: '0.1',
+        pid: process.pid,
+        port: addr.port,
+        host: '127.0.0.1',
+        instance_id: 'legacy-v01-live',
+        api_token: 'a'.repeat(64),
+        data_dir: dataDir,
+        started_at: '2026-12-25T00:00:00Z',
+      }),
+      'utf8',
+    )
+
+    // Active v0.1 daemon MUST NOT be reused as a v0.1.5 daemon
+    assert.equal(await probeDaemon(dataDir), null)
+
+    // And while its PID is still alive, ensureDaemon MUST NOT spawn a second concurrent writer
+    await assert.rejects(
+      () => ensureDaemon(dataDir, { timeoutMs: 300, pollIntervalMs: 40 }),
+      /Refusing to spawn a second daemon/i,
+    )
+  } finally {
+    await new Promise<void>((resolve) => fakeLegacyServer.close(() => resolve()))
+    await stopDaemon(dataDir).catch(() => {})
+    await rm(dataDir, { recursive: true, force: true })
   }
 })

@@ -19,8 +19,11 @@ import type {
   Target,
 } from '../core/types.ts'
 import {
+  isExplicitBlockerEventRecord,
   isProductionCompatibleConditions,
+  isValidUtcTimestamp,
   makeConclusionKey,
+  parseUtcTimestampMs,
   reasons,
   validateChangeInput,
 } from '../core/policy.ts'
@@ -952,4 +955,425 @@ test('rejects secrets in root_source_ids and distinguishes personal makeConclusi
   assert.notEqual(keyProjA, keyProjB)
   assert.notEqual(keyProjA, keyNoProj)
   assert.notEqual(keyProjB, keyNoProj)
+})
+
+test('v0.1.5 policy: structured needs_input (field_path + minimal_example) and strict extra/prototype key rejection', () => {
+  const projectState = createEmptyPartitionState({ space: 'project', project_id: 'demo-a' })
+
+  // Extra field on target -> needs_input with field_path, no silent stripping
+  const extraTarget = reducePropose(
+    projectState,
+    ACTOR_A,
+    { space: 'project', project_id: 'demo-a', extra_flag: true } as unknown as Target,
+    makeValidProgress(),
+    'op-extra-target',
+    { now: NOW },
+  )
+  assert.equal(extraTarget.mutated, false)
+  assert.ok('status' in extraTarget.result && extraTarget.result.status === 'needs_input')
+  assert.equal(extraTarget.result.field_path, 'target.extra_flag')
+  assert.ok(extraTarget.result.minimal_example && typeof extraTarget.result.minimal_example === 'object')
+
+  // Extra field on standard change (including working_plan-only fields on progress)
+  for (const field of ['unknown_prop', 'based_on', 'change_reason', 'valid_until'] as const) {
+    const res = reducePropose(
+      projectState,
+      ACTOR_A,
+      PROJECT_TARGET,
+      {
+        ...makeValidProgress(),
+        [field]: field === 'based_on' ? [] : '2027-01-31T00:00:00Z',
+      } as Record<string, unknown>,
+      `op-extra-std-${field}`,
+      { now: NOW },
+    )
+    assert.equal(res.mutated, false)
+    assert.ok('status' in res.result && res.result.status === 'needs_input')
+    assert.equal(res.result.field_path, `change.${field}`)
+    assert.ok(res.result.minimal_example)
+  }
+
+  // Extra field inside replaces ref
+  const extraRef = reducePropose(
+    projectState,
+    ACTOR_A,
+    PROJECT_TARGET,
+    {
+      ...makeValidProgress(),
+      replaces: { id: 'R1', rev: 1, extra: 'bad' } as unknown as ChangeInput['replaces'],
+    },
+    'op-extra-ref',
+    { now: NOW },
+  )
+  assert.equal(extraRef.mutated, false)
+  assert.ok('status' in extraRef.result && extraRef.result.status === 'needs_input')
+  assert.equal(extraRef.result.field_path, 'change.replaces.extra')
+
+  // Secret rejection never echoes the raw secret inside minimal_example
+  const rawSecret = 'sk-syntheticTopSecretToken9876543210'
+  const secretRes = reducePropose(
+    projectState,
+    ACTOR_A,
+    PROJECT_TARGET,
+    makeValidProgress({ text: `Leaked ${rawSecret}` }),
+    'op-no-echo-secret',
+    { now: NOW },
+  )
+  assert.ok('status' in secretRes.result && secretRes.result.status === 'needs_input')
+  assert.equal(JSON.stringify(secretRes.result.minimal_example).includes(rawSecret), false)
+})
+
+test('v0.1.5 policy: condition key/value hygiene and W06 conditions.blocked restriction', () => {
+  const projectState = createEmptyPartitionState({ space: 'project', project_id: 'demo-a' })
+  const globalState = createEmptyPartitionState({ space: 'global' })
+  const personalState = createEmptyPartitionState({ space: 'personal', actor_id: 'actor-a' })
+  const mainActorA: BindingContext = {
+    ...ACTOR_A,
+    session_role: 'main',
+    main_session_verified: true,
+  }
+
+  // Credential-like and forbidden condition keys rejected case-insensitively
+  const badConditionKeys = [
+    'access_token',
+    'RefreshToken',
+    'client_secret',
+    'WebhookSecret',
+    'password',
+    'PASSWORD',
+    'api_key',
+    'api-key',
+    'APIKEY',
+    'Authorization',
+    'approved',
+    'reviewer',
+    'pinned',
+    'status',
+    'origin',
+    'migrated_from_schema',
+    '   ',
+  ]
+  for (let i = 0; i < badConditionKeys.length; i++) {
+    const key = badConditionKeys[i]!
+    const res = reducePropose(
+      projectState,
+      ACTOR_A,
+      PROJECT_TARGET,
+      makeValidProgress({ conditions: { [key]: 'val' } }),
+      `op-bad-cond-key-${i}`,
+      { now: NOW },
+    )
+    assert.equal(res.mutated, false)
+    assert.ok(
+      'status' in res.result && res.result.status === 'needs_input',
+      `Expected condition key "${key}" to be rejected`,
+    )
+  }
+
+  // Prototype own property on conditions rejected
+  const protoCond = JSON.parse('{"__proto__":{"polluted":"yes"},"environment":"test"}') as Record<
+    string,
+    string
+  >
+  const protoRes = reducePropose(
+    projectState,
+    ACTOR_A,
+    PROJECT_TARGET,
+    makeValidProgress({ conditions: protoCond }),
+    'op-proto-cond',
+    { now: NOW },
+  )
+  assert.ok('status' in protoRes.result && protoRes.result.status === 'needs_input')
+
+  // Non-string environment/build/branch/version and whitespace-only strings rejected (never silently stripped)
+  for (const key of ['environment', 'build', 'branch', 'version'] as const) {
+    const numRes = reducePropose(
+      projectState,
+      ACTOR_A,
+      PROJECT_TARGET,
+      makeValidProgress({ conditions: { [key]: 42 as unknown as string } }),
+      `op-nonstring-${key}`,
+      { now: NOW },
+    )
+    assert.ok('status' in numRes.result && numRes.result.status === 'needs_input')
+    assert.equal(numRes.result.field_path, `change.conditions.${key}`)
+
+    const blankRes = reducePropose(
+      projectState,
+      ACTOR_A,
+      PROJECT_TARGET,
+      makeValidProgress({ conditions: { [key]: '   ' } }),
+      `op-blank-${key}`,
+      { now: NOW },
+    )
+    assert.ok('status' in blankRes.result && blankRes.result.status === 'needs_input')
+    assert.equal(blankRes.result.field_path, `change.conditions.${key}`)
+  }
+
+  // Boolean conditions.blocked ALLOWED on project progress
+  const okBlockedTrue = reducePropose(
+    projectState,
+    ACTOR_A,
+    PROJECT_TARGET,
+    makeValidProgress({ conditions: { environment: 'staging', blocked: true } }),
+    'op-blocked-ok-true',
+    { now: NOW },
+  )
+  assert.ok('status' in okBlockedTrue.result && okBlockedTrue.result.status === 'recorded')
+  assert.equal(isExplicitBlockerEventRecord(okBlockedTrue.state.records[0]!), true)
+
+  // Non-boolean conditions.blocked REJECTED even on project progress
+  for (const badBlocked of ['true', 'yes', 1, null] as unknown[]) {
+    const res = reducePropose(
+      projectState,
+      ACTOR_A,
+      PROJECT_TARGET,
+      makeValidProgress({
+        conditions: { blocked: badBlocked as boolean },
+      }),
+      `op-bad-blocked-${String(badBlocked)}`,
+      { now: NOW },
+    )
+    assert.ok('status' in res.result && res.result.status === 'needs_input')
+    assert.equal(res.result.field_path, 'change.conditions.blocked')
+  }
+
+  // conditions.blocked REJECTED on non-progress kinds and non-project spaces
+  const disallowedBlockedCases: Array<{
+    label: string
+    state: ReturnType<typeof createEmptyPartitionState>
+    target: Target
+    change: Record<string, unknown>
+  }> = [
+    {
+      label: 'working_plan',
+      state: projectState,
+      target: PROJECT_TARGET,
+      change: {
+        kind: 'working_plan',
+        stage: 'general',
+        topic: 'plan.blocked',
+        conditions: { blocked: true },
+        text: 'Plan text',
+        next_step: 'Next',
+        basis: 'S-1',
+        root_source_ids: ['S-1'],
+        based_on: [],
+        change_reason: 'init',
+      },
+    },
+    {
+      label: 'decision',
+      state: projectState,
+      target: PROJECT_TARGET,
+      change: {
+        kind: 'decision',
+        stage: 'planned',
+        topic: 'dec.blocked',
+        conditions: { blocked: false },
+        text: 'Decision text',
+        basis: 'S-1',
+        root_source_ids: ['S-1'],
+      },
+    },
+    {
+      label: 'observation',
+      state: projectState,
+      target: PROJECT_TARGET,
+      change: {
+        kind: 'observation',
+        stage: 'tested',
+        topic: 'obs.blocked',
+        conditions: { environment: 'test', blocked: true },
+        text: 'Observation text',
+        basis: 'S-1',
+        root_source_ids: ['S-1'],
+      },
+    },
+    {
+      label: 'global progress',
+      state: globalState,
+      target: GLOBAL_TARGET,
+      change: {
+        ...makeValidProgress(),
+        conditions: { blocked: true },
+      },
+    },
+    {
+      label: 'personal progress',
+      state: personalState,
+      target: PERSONAL_TARGET,
+      change: {
+        ...makeValidProgress(),
+        conditions: { blocked: true },
+      },
+    },
+  ]
+
+  for (const c of disallowedBlockedCases) {
+    const res = reducePropose(c.state, mainActorA, c.target, c.change, `op-disallow-${c.label}`, {
+      now: NOW,
+    })
+    assert.equal(res.mutated, false)
+    assert.ok('status' in res.result && res.result.status === 'needs_input', c.label)
+    assert.equal(res.result.field_path, 'change.conditions.blocked', c.label)
+  }
+})
+
+test('v0.1.5 policy: pure arithmetic UTC calendar parser and H01 session write authority matrix', () => {
+  // Valid calendar dates including leap years and fractional ms
+  assert.equal(isValidUtcTimestamp('2024-02-29T23:59:59.999Z'), true)
+  assert.equal(isValidUtcTimestamp('2000-02-29T00:00:00Z'), true)
+  assert.equal(isValidUtcTimestamp('2027-01-31T00:00:00Z'), true)
+  assert.equal(
+    parseUtcTimestampMs('2027-01-31T00:00:00Z'),
+    parseUtcTimestampMs('2027-01-31T00:00:00.000Z'),
+  )
+  assert.equal(parseUtcTimestampMs('1970-01-01T00:00:00Z'), 0)
+
+  // Invalid calendar dates or offsets rejected without wall-clock Date object
+  for (const invalidUtc of [
+    '2026-02-29T00:00:00Z', // 2026 is not a leap year
+    '1900-02-29T00:00:00Z', // 1900 is not a leap year
+    '2026-04-31T00:00:00Z',
+    '2026-13-01T00:00:00Z',
+    '2026-00-10T00:00:00Z',
+    '2026-01-00T00:00:00Z',
+    '2026-01-01T24:00:00Z',
+    '2026-01-01T00:60:00Z',
+    '2026-01-01T00:00:60Z',
+    '2026-01-01T00:00:00+08:00',
+    '2026-01-01 00:00:00Z',
+  ]) {
+    assert.equal(isValidUtcTimestamp(invalidUtc), false, `Expected invalid UTC: ${invalidUtc}`)
+  }
+
+  // H01 write authority checks across verified main, unverified legacy, unknown, subagent, worker, background, unbound
+  const projectState = createEmptyPartitionState({ space: 'project', project_id: 'demo-a' })
+  const personalState = createEmptyPartitionState({ space: 'personal', actor_id: 'actor-a' })
+  const validPlan: ChangeInput = {
+    kind: 'working_plan',
+    stage: 'general',
+    topic: 'auth.matrix',
+    conditions: {},
+    text: 'Trial plan under verified main session',
+    next_step: 'Verify child session rejection',
+    basis: 'Spec H01',
+    root_source_ids: ['H01-1'],
+    based_on: [],
+    change_reason: 'Initial trial',
+  }
+
+  // 1. Verified main session succeeds on working_plan
+  const verifiedMain: BindingContext = {
+    ...ACTOR_A,
+    session_role: 'main',
+    main_session_verified: true,
+  }
+  const okMain = reducePropose(projectState, verifiedMain, PROJECT_TARGET, validPlan, 'op-h01-main', {
+    now: NOW,
+  })
+  assert.equal(okMain.mutated, true)
+  assert.ok('status' in okMain.result && okMain.result.status === 'recorded')
+
+  // 2. Unverified legacy agent_direct (no main_session_verified) -> working_plan returns unavailable, progress still allowed
+  const unverifiedPlan = reducePropose(
+    projectState,
+    ACTOR_A,
+    PROJECT_TARGET,
+    validPlan,
+    'op-h01-unverified-plan',
+    { now: NOW },
+  )
+  assert.equal(unverifiedPlan.mutated, false)
+  assert.deepEqual(unverifiedPlan.result, {
+    error: 'unavailable',
+    message: 'working_plan writes require a verified main session',
+  })
+
+  // Self-claimed session_role='main' without main_session_verified=true MUST fail
+  const selfClaimedMain = reducePropose(
+    projectState,
+    { ...ACTOR_A, session_role: 'main', main_session_verified: false },
+    PROJECT_TARGET,
+    validPlan,
+    'op-h01-self-claimed',
+    { now: NOW },
+  )
+  assert.equal(selfClaimedMain.mutated, false)
+  assert.ok('error' in selfClaimedMain.result && selfClaimedMain.result.error === 'unavailable')
+
+  // session_role='unknown' MUST fail working_plan even if main_session_verified=true were passed
+  const unknownRole = reducePropose(
+    projectState,
+    { ...ACTOR_A, session_role: 'unknown', main_session_verified: true },
+    PROJECT_TARGET,
+    validPlan,
+    'op-h01-unknown',
+    { now: NOW },
+  )
+  assert.equal(unknownRole.mutated, false)
+  assert.ok('error' in unknownRole.result && unknownRole.result.error === 'unavailable')
+
+  // 3. Background, worker, and subagent roles MUST be blocked on ALL writes (project & personal) with zero receipts
+  const blockedBindings: Array<{ label: string; binding: BindingContext }> = [
+    { label: 'subagent', binding: { ...verifiedMain, session_role: 'subagent' } },
+    { label: 'worker', binding: { ...verifiedMain, session_role: 'worker' } },
+    { label: 'is_background', binding: { ...verifiedMain, is_background: true } },
+  ]
+  for (const { label, binding } of blockedBindings) {
+    const planRes = reducePropose(
+      okMain.state,
+      binding,
+      PROJECT_TARGET,
+      { ...validPlan, replaces: { id: 'R1', rev: 1 }, change_reason: 'child edit' },
+      'op-h01-main', // Even trying to replay main session's operation_id is blocked!
+      { now: NOW },
+    )
+    assert.equal(planRes.mutated, false, label)
+    assert.ok('error' in planRes.result && planRes.result.error === 'unavailable', label)
+
+    const progRes = reducePropose(
+      projectState,
+      binding,
+      PROJECT_TARGET,
+      makeValidProgress(),
+      `op-h01-prog-${label}`,
+      { now: NOW },
+    )
+    assert.equal(progRes.mutated, false, label)
+    assert.ok('error' in progRes.result && progRes.result.error === 'unavailable', label)
+
+    const epRes = reducePropose(
+      personalState,
+      binding,
+      { space: 'personal' },
+      {
+        kind: 'episode',
+        stage: 'general',
+        topic: 'bg.ep',
+        text: 'Background note',
+        basis: 'bg-1',
+        root_source_ids: ['bg-1'],
+      },
+      `op-h01-ep-${label}`,
+      { now: NOW },
+    )
+    assert.equal(epRes.mutated, false, label)
+    assert.ok('error' in epRes.result && epRes.result.error === 'unavailable', label)
+  }
+
+  // 4. Unbound workspace (bound_project_id undefined or null or mismatched) returns unbound for working_plan
+  for (const boundProjectId of [undefined, null, 'other-proj'] as const) {
+    const res = reducePropose(
+      projectState,
+      { ...verifiedMain, bound_project_id: boundProjectId },
+      PROJECT_TARGET,
+      validPlan,
+      `op-h01-unbound-${String(boundProjectId)}`,
+      { now: NOW },
+    )
+    assert.equal(res.mutated, false)
+    assert.ok('error' in res.result && res.result.error === 'unbound')
+  }
 })
