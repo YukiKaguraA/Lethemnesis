@@ -2090,6 +2090,33 @@ function applySingleReviewStep(
   }
 }
 
+function hashReviewDecisionPayload(decision: ReviewDecisionInput): string {
+  return hashOwnerActionPayload(decision.action, {
+    expected_partition_rev: decision.expected_partition_rev ?? null,
+    proposal_id: decision.proposal_id,
+    action: decision.action,
+    expected_candidate_rev: decision.expected_candidate_rev,
+    expected_target_rev: decision.expected_target_rev ?? null,
+    note: decision.note?.trim() || null,
+  })
+}
+
+function hashBatchReviewPayload(
+  decisions: readonly ReviewDecisionInput[],
+  options?: BatchReviewOptions,
+): string {
+  return hashOwnerActionPayload('batch', {
+    expected_partition_rev: options?.expected_partition_rev ?? null,
+    items: decisions.map((d) => ({
+      proposal_id: d.proposal_id,
+      action: d.action,
+      expected_candidate_rev: d.expected_candidate_rev,
+      expected_target_rev: d.expected_target_rev ?? null,
+      note: d.note?.trim() || null,
+    })),
+  })
+}
+
 /**
  * Pure state transition for owner review decisions (`approve`, `reject`, `defer`).
  * Strictly verifies `expected_candidate_rev` and `expected_target_rev`, increments
@@ -2107,13 +2134,7 @@ export function applyReviewDecision(
   if (reviewer.length > 0 && ownerOpId && ownerOpId.length > 0) {
     const oaKey = makeOwnerActionKey(reviewer, ownerOpId)
     const oaAction: OwnerActionType = decision.action
-    const payloadHash = hashOwnerActionPayload(oaAction, {
-      proposal_id: decision.proposal_id,
-      action: decision.action,
-      expected_candidate_rev: decision.expected_candidate_rev,
-      expected_target_rev: decision.expected_target_rev ?? null,
-      note: decision.note?.trim() || null,
-    })
+    const payloadHash = hashReviewDecisionPayload(decision)
     const existingOa = state.owner_actions[oaKey]
     if (existingOa) {
       if (existingOa.action === oaAction && existingOa.payload_hash === payloadHash) {
@@ -2173,13 +2194,7 @@ export function applyReviewDecision(
     const effectiveOwnerOpId =
       ownerOpId && ownerOpId.length > 0 ? ownerOpId : `auto-${ownerActionId}`
     const oaAction: OwnerActionType = decision.action
-    const payloadHash = hashOwnerActionPayload(oaAction, {
-      proposal_id: decision.proposal_id,
-      action: decision.action,
-      expected_candidate_rev: decision.expected_candidate_rev,
-      expected_target_rev: decision.expected_target_rev ?? null,
-      note: decision.note?.trim() || null,
-    })
+    const payloadHash = hashReviewDecisionPayload(decision)
     const recordedAt = isValidUtcTimestamp(now) ? now : '2026-01-01T00:00:00Z'
     const receipt: OwnerActionReceipt = {
       owner_action_id: ownerActionId,
@@ -2251,16 +2266,7 @@ export function applyBatchReview(
 
   if (batchReviewer.length > 0 && ownerOpId && ownerOpId.length > 0) {
     const oaKey = makeOwnerActionKey(batchReviewer, ownerOpId)
-    const payloadHash = hashOwnerActionPayload(
-      'batch',
-      decisions.map((d) => ({
-        proposal_id: d.proposal_id,
-        action: d.action,
-        expected_candidate_rev: d.expected_candidate_rev,
-        expected_target_rev: d.expected_target_rev ?? null,
-        note: d.note?.trim() || null,
-      })),
-    )
+    const payloadHash = hashBatchReviewPayload(decisions, options)
     const existingOa = state.owner_actions[oaKey]
     if (existingOa) {
       if (existingOa.action === 'batch' && existingOa.payload_hash === payloadHash) {
@@ -2418,16 +2424,7 @@ export function applyBatchReview(
     const ownerActionId = allocateOwnerActionId(currentState)
     const effectiveOwnerOpId =
       ownerOpId && ownerOpId.length > 0 ? ownerOpId : `auto-batch-${ownerActionId}`
-    const payloadHash = hashOwnerActionPayload(
-      'batch',
-      decisions.map((d) => ({
-        proposal_id: d.proposal_id,
-        action: d.action,
-        expected_candidate_rev: d.expected_candidate_rev,
-        expected_target_rev: d.expected_target_rev ?? null,
-        note: d.note?.trim() || null,
-      })),
-    )
+    const payloadHash = hashBatchReviewPayload(decisions, options)
     const recordedAt = isValidUtcTimestamp(now) ? now : '2026-01-01T00:00:00Z'
     const batchResult = { ok: allOk, results }
     const receipt: OwnerActionReceipt = {
@@ -2690,6 +2687,10 @@ export function applyOwnerReopen(
     ownerOpId.length === 0 ||
     proposalId.length === 0 ||
     reason.length === 0 ||
+    !Number.isSafeInteger(input.expected_partition_rev) ||
+    input.expected_partition_rev < 1 ||
+    !Number.isSafeInteger(input.expected_candidate_rev) ||
+    input.expected_candidate_rev < 1 ||
     !isValidUtcTimestamp(now)
   ) {
     return {
@@ -2697,7 +2698,7 @@ export function applyOwnerReopen(
       response: {
         ok: false,
         outcome: 'invalid_request',
-        message: 'Reopen requires non-empty reviewer, owner_operation_id, proposal_id, reason, and valid UTC clock',
+        message: 'Reopen requires non-empty reviewer, owner_operation_id, proposal_id, reason, valid revisions, and valid UTC clock',
       },
       mutated: false,
     }
@@ -2705,6 +2706,7 @@ export function applyOwnerReopen(
 
   const oaKey = makeOwnerActionKey(reviewer, ownerOpId)
   const payloadHash = hashOwnerActionPayload('reopen', {
+    expected_partition_rev: input.expected_partition_rev,
     proposal_id: proposalId,
     expected_candidate_rev: input.expected_candidate_rev,
     expected_target_rev: input.expected_target_rev,
@@ -3034,6 +3036,10 @@ export function applyOwnerCorrect(
     ownerOpId.length === 0 ||
     targetId.length === 0 ||
     reason.length === 0 ||
+    !Number.isSafeInteger(input.expected_partition_rev) ||
+    input.expected_partition_rev < 1 ||
+    !Number.isSafeInteger(input.expected_target_rev) ||
+    input.expected_target_rev < 1 ||
     patchText.length === 0 ||
     patchBasis.length === 0 ||
     rawPatchRoots.length === 0 ||
@@ -3065,6 +3071,7 @@ export function applyOwnerCorrect(
 
   const oaKey = makeOwnerActionKey(reviewer, ownerOpId)
   const payloadHash = hashOwnerActionPayload('correct', {
+    expected_partition_rev: input.expected_partition_rev,
     id: targetId,
     expected_target_rev: input.expected_target_rev,
     expected_impact_fingerprint: input.expected_impact_fingerprint ?? null,
@@ -3370,6 +3377,10 @@ export function applyOwnerWithdraw(
     ownerOpId.length === 0 ||
     targetId.length === 0 ||
     reason.length === 0 ||
+    !Number.isSafeInteger(input.expected_partition_rev) ||
+    input.expected_partition_rev < 1 ||
+    !Number.isSafeInteger(input.expected_target_rev) ||
+    input.expected_target_rev < 1 ||
     !isValidUtcTimestamp(now)
   ) {
     return {
@@ -3385,6 +3396,7 @@ export function applyOwnerWithdraw(
 
   const oaKey = makeOwnerActionKey(reviewer, ownerOpId)
   const payloadHash = hashOwnerActionPayload('withdraw', {
+    expected_partition_rev: input.expected_partition_rev,
     id: targetId,
     expected_target_rev: input.expected_target_rev,
     expected_impact_fingerprint: input.expected_impact_fingerprint ?? null,
@@ -3713,6 +3725,8 @@ export function applyOwnerPin(
   if (
     reviewer.length === 0 ||
     ownerOpId.length === 0 ||
+    !Number.isSafeInteger(input.expected_partition_rev) ||
+    input.expected_partition_rev < 1 ||
     !isValidUtcTimestamp(now) ||
     (input.action === 'pin' &&
       (input.id.trim().length === 0 || !Number.isSafeInteger(input.rev) || input.rev < 1)) ||
@@ -3739,11 +3753,13 @@ export function applyOwnerPin(
     oaAction,
     input.action === 'pin'
       ? {
+          expected_partition_rev: input.expected_partition_rev,
           expected_pinned: normalizedExpectedPinned,
           id: input.id.trim(),
           rev: input.rev,
         }
       : {
+          expected_partition_rev: input.expected_partition_rev,
           expected_pinned: normalizedExpectedPinned,
         },
   )

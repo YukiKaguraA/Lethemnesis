@@ -721,11 +721,7 @@ export function isWriteBlockedSession(binding: BindingContext): boolean {
 
 export function isVerifiedMainSession(binding: BindingContext): boolean {
   if (isWriteBlockedSession(binding)) return false
-  if (binding.session_role === 'unknown') return false
-  return (
-    binding.main_session_verified === true &&
-    (binding.session_role === 'main' || binding.session_role === undefined)
-  )
+  return binding.session_role === 'main' && binding.main_session_verified === true
 }
 
 export type BindingValidationResult =

@@ -1164,4 +1164,48 @@ test('D03 negative corruption matrix: every bad archive or broken invariant exit
     manifest['exported_at'] = '2026-02-30T00:00:00Z'
     await writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2))
   })
+
+  // 23. D03 owner_actions semantic receipt reconciliation across reopen, correct, withdraw, approve, reject, pin
+  await runPayloadMutationCase('owner-action-approve-outcome-tampered', (_payload, state) => {
+    const oa = (state['owner_actions'] as Record<string, Record<string, unknown>>)[
+      JSON.stringify(['synthetic-owner', 'owner-op-approve-p5'])
+    ]!
+    ;(oa['result'] as Record<string, unknown>)['outcome'] = 'rejected'
+  })
+  await runPayloadMutationCase('owner-action-reopen-proposal-tampered', (_payload, state) => {
+    const oa = (state['owner_actions'] as Record<string, Record<string, unknown>>)[
+      JSON.stringify(['synthetic-owner', 'owner-op-reopen-p1'])
+    ]!
+    ;(oa['result'] as Record<string, unknown>)['proposal_id'] = 'P5'
+  })
+  await runPayloadMutationCase('owner-action-reject-outcome-tampered', (_payload, state) => {
+    const oa = (state['owner_actions'] as Record<string, Record<string, unknown>>)[
+      JSON.stringify(['synthetic-owner', 'owner-op-reject-p1'])
+    ]!
+    ;(oa['result'] as Record<string, unknown>)['outcome'] = 'approved'
+  })
+  await runPayloadMutationCase('owner-action-correct-proposal-tampered', (_payload, state) => {
+    const oa = (state['owner_actions'] as Record<string, Record<string, unknown>>)[
+      JSON.stringify(['synthetic-owner', 'owner-op-correct-d2'])
+    ]!
+    ;(oa['result'] as Record<string, unknown>)['proposal_id'] = 'P2'
+  })
+  await runPayloadMutationCase('owner-action-withdraw-record-tampered', (_payload, state) => {
+    const oa = (state['owner_actions'] as Record<string, Record<string, unknown>>)[
+      JSON.stringify(['synthetic-owner', 'owner-op-withdraw-r3'])
+    ]!
+    ;(oa['result'] as Record<string, unknown>)['record_id'] = 'D1'
+  })
+  await runPayloadMutationCase('owner-action-pin-target-tampered', (_payload, state) => {
+    const oa = (state['owner_actions'] as Record<string, Record<string, unknown>>)[
+      JSON.stringify(['synthetic-owner', 'owner-op-pin-r3'])
+    ]!
+    ;(oa['result'] as Record<string, unknown>)['pinned'] = { id: 'D1', rev: 2 }
+  })
+  await runPayloadMutationCase('owner-action-result-action-id-tampered', (_payload, state) => {
+    const oa = (state['owner_actions'] as Record<string, Record<string, unknown>>)[
+      JSON.stringify(['synthetic-owner', 'owner-op-pin-r3'])
+    ]!
+    ;(oa['result'] as Record<string, unknown>)['owner_action_id'] = 'W999'
+  })
 })
