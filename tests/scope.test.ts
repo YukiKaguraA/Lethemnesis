@@ -141,3 +141,109 @@ test('T02: pending/rejected proposals stay invisible and withdrawing B never rev
   assert.deepEqual(history.item.available_revs, [1])
   assert.deepEqual(history.item.root_source_ids, ['req-a'])
 })
+
+test('I02: isolate the project directory, batch and preference fallback from delegated callers', () => {
+  const preference = seedConfirmedRecordForTest(globalState, {
+    ...decision, kind: 'preference', text: 'Global preference',
+  }, now)
+  const worker = {
+    ...ctx, globalState: preference,
+    binding: { ...binding, session_role: 'worker', allow_global_fallback: true } as const,
+  }
+  const directory = search(worker, target, { mode: 'scope_summary' })
+  assert.ok('items' in directory)
+  assert.deepEqual(directory.items.map(i => i.id), ['D1'])
+  const view = brief(worker, target)
+  assert.ok('text' in view && view.text.includes('Alpha') && !view.text.includes('Global preference'))
+  const refs = [{ id: 'D1', rev: 1 }]
+  for (const forbidden of [personal, other, { space: 'global' } as const]) {
+    assert.equal('items' in search(worker, forbidden, { mode: 'filter' }), false)
+    assert.equal('items' in get(worker, forbidden, { refs }), false)
+  }
+  const unbound = { ...worker, binding: { ...worker.binding, bound_project_id: null } }
+  assert.equal('items' in search(unbound, target, { mode: 'handoff' }), false)
+  const local = brief({ ...ctx, globalState: preference, binding: { ...binding, allow_global_fallback: false } }, target)
+  assert.ok('text' in local && !local.text.includes('Global preference'))
+})
+
+test('I02: a cursor cannot be moved between projects sharing IDs, revision and clock', () => {
+  const a = seedConfirmedRecordForTest(projectState, { ...decision, id: 'D2', topic: 'next' }, now)
+  const b = seedConfirmedRecordForTest(createEmptyPartitionState(other), decision, now)
+  const filter = { mode: 'filter', limit: 1 } as const
+  const first = search({ ...ctx, projectState: a, readAt: now }, target, filter)
+  assert.ok('next_cursor' in first && first.next_cursor)
+  const changed = search({
+    ...ctx, projectState: b, readAt: now, binding: { ...binding, bound_project_id: other.project_id },
+  }, other, { ...filter, cursor: first.next_cursor })
+  assert.ok('error' in changed && changed.error === 'needs_input')
+  assert.ok(!JSON.stringify(changed).includes('Alpha'))
+})
+
+test('I01: new search and batch calls return actionable target errors without changing legacy shapes', () => {
+  const invalid = { space: 'global', project_id: 'demo-a' } as const
+  const forged = { ...personal, actor_id: 'other' }
+  const refs = [{ id: 'D1', rev: 1 }]
+  const global = { space: 'global' } as const
+  for (const [result, field, example] of [
+    [search(ctx, global, { mode: 'handoff' }), 'target.space', 'query'],
+    [search(ctx, personal, { mode: 'handoff' }), 'target.space', 'query'],
+    [search(ctx, invalid, { mode: 'filter' }), 'target.project_id', 'query'],
+    [get(ctx, forged, { refs }), 'target.actor_id', 'refs'],
+  ] as const) {
+    assert.ok('error' in result && result.error === 'needs_input')
+    assert.equal(result.field_path, field)
+    assert.ok(result.message && result.minimal_example && example in result.minimal_example)
+    assert.ok(!JSON.stringify(result).includes('other'))
+  }
+  assert.deepEqual(search(ctx, forged, { mode: 'recent' }), { error: 'needs_input' })
+  assert.deepEqual(get(ctx, forged, 'D1'), { error: 'unavailable' })
+})
+
+test('I02/I03: canonical bindings apply to handoff and pagination, while handoff requires a pin', () => {
+  const state = seedConfirmedRecordForTest(projectState, { ...decision, id: 'D2', topic: 'next' }, now)
+  const source = { ...ctx, projectState: state }
+  const q = { mode: 'handoff', limit: 1 } as const
+  const first = search(source, target, q)
+  assert.ok('next_cursor' in first && first.next_cursor)
+  const continuation = { ...q, cursor: first.next_cursor }
+  const previousId = first.items[0]!.id
+  for (const change of [{ bound_project_id: ' demo-a ' }, { actor_id: ' a ' }]) {
+    const page = search({ ...source, binding: { ...binding, ...change } }, target, continuation)
+    assert.ok('items' in page && page.items[0]!.id !== previousId)
+  }
+  const { bound_project_id, ...unpinned } = binding
+  const loose = { ...source, binding: unpinned }
+  assert.ok('items' in search(loose, target, { mode: 'filter' }))
+  assert.deepEqual(search(loose, target, q), { error: 'unbound' })
+})
+
+for (const link of ['project', 'global'] as const) {
+  test('I03: personal page invalidates only on relevant linked ' + link + ' changes', () => {
+    const personalTarget = link === 'project' ? { ...personal, project_id: target.project_id } : personal
+    let state = createEmptyPartitionState({ ...personal, actor_id: 'a' })
+    for (const id of ['one', 'two']) {
+      const written = reducePropose(state, binding, personalTarget, {
+        kind: 'experience', stage: 'general', topic: 'note.' + id, text: 'note ' + id,
+        linked_event_id: 'D1', basis: 'synthetic', root_source_ids: [id],
+      }, id, { now })
+      assert.ok('status' in written.result && written.result.status === 'recorded')
+      state = written.state
+    }
+    const source = { ...ctx, personalState: state, sourceVerifier: () => ({ verifiable: true }),
+      globalState: seedConfirmedRecordForTest(globalState, decision, now) }
+    const q = { mode: 'filter', limit: 1 } as const
+    const first = search(source, personal, q)
+    assert.ok('next_cursor' in first && first.next_cursor)
+    assert.equal(first.items[0]!.source_status, 'available')
+    const next = { ...q, cursor: first.next_cursor }
+    const change = (key: 'globalState' | 'projectState') => {
+      const partition = source[key]!
+      return { ...source, [key]: { ...partition, partition_rev: partition.partition_rev + 1,
+        records: partition.records.map(r => ({ ...r, status: 'withdrawn' as const })) } }
+    }
+    const unrelated = search(change(link === 'project' ? 'globalState' : 'projectState'), personal, next)
+    assert.ok('items' in unrelated && unrelated.items[0]?.source_status === 'available')
+    const changed = search(change(link === 'project' ? 'projectState' : 'globalState'), personal, next)
+    assert.ok('error' in changed && changed.error === 'stale_cursor' && changed.restart_from_first_page)
+  })
+}

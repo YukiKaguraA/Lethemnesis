@@ -1,3 +1,4 @@
+import { isWriteBlockedSession } from './policy.ts'
 import { contradictionHint, newestFirst, readScope } from './read.ts'
 import type { BriefModule, RecordEntry } from './types.ts'
 
@@ -6,7 +7,7 @@ const MAX_POINTS = 500
 const PREFERENCE_POINTS = 100
 
 function confirmed(r: RecordEntry): boolean {
-  return r.status === 'confirmed' && r.kind !== 'hypothesis'
+  return r.status === 'confirmed' && r.kind !== 'hypothesis' && r.kind !== 'working_plan'
 }
 
 function formatLine(r: RecordEntry, budget: number, hint?: string): string {
@@ -22,7 +23,8 @@ export const brief: BriefModule['brief'] = (ctx, target) => {
   const scope = readScope(ctx, target)
   if ('error' in scope) return { error: 'unbound' }
   const current = scope.records.filter(confirmed).sort(newestFirst)
-  const global = scope.target.space === 'global' ? scope : readScope(ctx, { space: 'global' })
+  const localOnly = isWriteBlockedSession(ctx.binding) || ctx.binding.allow_global_fallback === false
+  const global = scope.target.space === 'global' || localOnly ? scope : readScope(ctx, { space: 'global' })
   if ('error' in global) return { error: 'unbound' }
 
   // A more specific approved preference has priority over a global default.
@@ -37,7 +39,11 @@ export const brief: BriefModule['brief'] = (ctx, target) => {
     remaining -= Array.from(line).length
   }
 
-  const facts = current.filter((r) => r.kind !== 'preference').slice(0, MAX_LINES - lines.length)
+  const pin = scope.target.space === 'project' ? ctx.projectState?.pinned : null
+  const eligible = current.filter(r => r.kind !== 'preference')
+  const pinned = pin && eligible.find(r => r.id === pin.id && r.rev === pin.rev)
+  const ordered = pinned ? [pinned, ...eligible.filter(r => r !== pinned)] : eligible
+  const facts = ordered.slice(0, MAX_LINES - lines.length)
   for (const [index, r] of facts.entries()) {
     // Count separators and reserve a share for every remaining record.
     if (lines.length) remaining--
