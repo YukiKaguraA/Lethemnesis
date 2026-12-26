@@ -2815,12 +2815,13 @@ test('R01-R03, L01, W06 legacy migration & validateBundle compliance: reopen/rep
   })
 
   // Owner reopens P1 -> creates P2 (origin: 'owner_reopen')
+  const revBeforeReop1 = state.partition_rev
   const reop1 = applyOwnerReopen(
     state,
     {
       reviewer: 'owner',
       owner_operation_id: 'own-reopen-1',
-      expected_partition_rev: state.partition_rev,
+      expected_partition_rev: revBeforeReop1,
       proposal_id: p1Id,
       expected_candidate_rev: 1,
       expected_target_rev: null,
@@ -2833,13 +2834,13 @@ test('R01-R03, L01, W06 legacy migration & validateBundle compliance: reopen/rep
   const p2Id = reop1.response.result['proposal_id'] as string
   state = reop1.state
 
-  // Idempotent retry of own-reopen-1 returns exact same result without mutating; different payload conflicts
+  // Exact retry of own-reopen-1 with original expected_partition_rev replays even after partition_rev advanced
   const reop1Retry = applyOwnerReopen(
     state,
     {
       reviewer: 'owner',
       owner_operation_id: 'own-reopen-1',
-      expected_partition_rev: 1, // Even stale expected_partition_rev replays idempotently!
+      expected_partition_rev: revBeforeReop1,
       proposal_id: p1Id,
       expected_candidate_rev: 1,
       expected_target_rev: null,
@@ -2850,6 +2851,24 @@ test('R01-R03, L01, W06 legacy migration & validateBundle compliance: reopen/rep
   assert.equal(reop1Retry.mutated, false)
   assert.equal(reop1Retry.response.ok, true)
   assert.equal(reop1Retry.response.replayed, true)
+
+  // Reusing own-reopen-1 with a DIFFERENT expected_partition_rev MUST conflict with operation_payload_mismatch
+  const reop1ChangedRev = applyOwnerReopen(
+    state,
+    {
+      reviewer: 'owner',
+      owner_operation_id: 'own-reopen-1',
+      expected_partition_rev: state.partition_rev,
+      proposal_id: p1Id,
+      expected_candidate_rev: 1,
+      expected_target_rev: null,
+      reason: 'Accidental rejection click',
+    },
+    '2026-12-25T12:03:30Z',
+  )
+  assert.equal(reop1ChangedRev.mutated, false)
+  assert.equal(reop1ChangedRev.response.ok, false)
+  assert.equal(reop1ChangedRev.response.conflict_code, 'operation_payload_mismatch')
 
   const reop1Mismatch = applyOwnerReopen(
     state,
@@ -3231,6 +3250,279 @@ test('R01-R03, L01, W06 legacy migration & validateBundle compliance: reopen/rep
   })
   assert.equal(upgradedLegacy.records[0]?.migrated_from_schema, '0.1')
   assert.equal(isExplicitBlockerEventRecord(upgradedLegacy.records[0]!), false)
+})
+
+test('v0.1.5 owner action idempotency: expected_partition_rev distinguishes exact retry from operation_payload_mismatch across all owner actions', () => {
+  const PROJ: Target = { space: 'project', project_id: 'demo-idem' }
+  const MAIN_A: BindingContext = {
+    actor_id: 'actor-a',
+    host: 'codex',
+    instance: 'inst-idem-a',
+    producer: 'agent_direct',
+    bound_project_id: 'demo-idem',
+    session_role: 'main',
+    main_session_verified: true,
+  }
+  let state = createEmptyPartitionState({ space: 'project', project_id: 'demo-idem' })
+
+  // Create two pending decisions: P1 (reject -> reopen -> approve) and P2 (batch approve)
+  const p1Res = reducePropose(
+    state,
+    MAIN_A,
+    PROJ,
+    {
+      kind: 'decision',
+      stage: 'planned',
+      topic: 'idem.alpha',
+      text: 'Alpha choice',
+      basis: 'B-1',
+      root_source_ids: ['B-1'],
+    },
+    'op-idem-p1',
+    { now: '2026-12-26T00:00:00Z' },
+  )
+  state = p1Res.state
+  assert.ok('status' in p1Res.result && p1Res.result.id)
+  const p1Id = p1Res.result.id
+
+  const p2Res = reducePropose(
+    state,
+    MAIN_A,
+    PROJ,
+    {
+      kind: 'decision',
+      stage: 'planned',
+      topic: 'idem.beta',
+      text: 'Beta choice',
+      basis: 'B-2',
+      root_source_ids: ['B-2'],
+    },
+    'op-idem-p2',
+    { now: '2026-12-26T00:01:00Z' },
+  )
+  state = p2Res.state
+  assert.ok('status' in p2Res.result && p2Res.result.id)
+  const p2Id = p2Res.result.id
+
+  // 1. Reject P1 with owner_operation_id + expected_partition_rev
+  const revBeforeReject = state.partition_rev
+  const rejectInput = {
+    proposal_id: p1Id,
+    action: 'reject' as const,
+    expected_candidate_rev: 1,
+    reviewer: 'owner',
+    owner_operation_id: 'own-reject-p1',
+    expected_partition_rev: revBeforeReject,
+  }
+  const rej1 = applyReviewDecision(state, rejectInput, '2026-12-26T00:02:00Z')
+  assert.equal(rej1.result.ok, true)
+  state = rej1.state
+
+  const rejReplay = applyReviewDecision(state, rejectInput, '2026-12-26T00:02:05Z')
+  assert.equal(rejReplay.mutated, false)
+  assert.equal(rejReplay.result.ok, true)
+  assert.deepEqual(rejReplay.result, rej1.result)
+
+  const rejMismatch = applyReviewDecision(
+    state,
+    { ...rejectInput, expected_partition_rev: state.partition_rev },
+    '2026-12-26T00:02:10Z',
+  )
+  assert.equal(rejMismatch.mutated, false)
+  assert.equal(rejMismatch.result.ok, false)
+  assert.equal(rejMismatch.result.conflict_code, 'operation_payload_mismatch')
+
+  // 2. Reopen P1 -> P3
+  const revBeforeReopen = state.partition_rev
+  const reopenInput = {
+    reviewer: 'owner',
+    owner_operation_id: 'own-reopen-p1',
+    expected_partition_rev: revBeforeReopen,
+    proposal_id: p1Id,
+    expected_candidate_rev: 1,
+    expected_target_rev: null,
+    reason: 'Reopen alpha',
+  }
+  const reop1 = applyOwnerReopen(state, reopenInput, '2026-12-26T00:03:00Z')
+  assert.equal(reop1.response.ok, true)
+  const p3Id = reop1.response.result['proposal_id'] as string
+  state = reop1.state
+
+  const reopReplay = applyOwnerReopen(state, reopenInput, '2026-12-26T00:03:05Z')
+  assert.equal(reopReplay.response.ok, true)
+  assert.equal(reopReplay.response.replayed, true)
+  const reopMismatch = applyOwnerReopen(
+    state,
+    { ...reopenInput, expected_partition_rev: state.partition_rev },
+    '2026-12-26T00:03:10Z',
+  )
+  assert.equal(reopMismatch.response.ok, false)
+  assert.equal(reopMismatch.response.conflict_code, 'operation_payload_mismatch')
+
+  // 3. Batch approve P3 + P2 with owner_operation_id + expected_partition_rev
+  const revBeforeBatch = state.partition_rev
+  const batchItems = [
+    {
+      proposal_id: p3Id,
+      action: 'approve' as const,
+      expected_candidate_rev: 1,
+      reviewer: 'owner',
+    },
+    {
+      proposal_id: p2Id,
+      action: 'approve' as const,
+      expected_candidate_rev: 1,
+      reviewer: 'owner',
+    },
+  ]
+  const batchOpts = {
+    reviewer: 'owner',
+    owner_operation_id: 'own-batch-1',
+    expected_partition_rev: revBeforeBatch,
+  }
+  const batch1 = applyBatchReview(state, batchItems, '2026-12-26T00:04:00Z', batchOpts)
+  assert.equal(batch1.result.ok, true)
+  const d1Id = batch1.result.results[0]!.record_id!
+  state = batch1.state
+
+  const batchReplay = applyBatchReview(state, batchItems, '2026-12-26T00:04:05Z', batchOpts)
+  assert.equal(batchReplay.mutated, false)
+  assert.equal(batchReplay.result.ok, true)
+  assert.deepEqual(batchReplay.result, batch1.result)
+
+  const batchMismatch = applyBatchReview(
+    state,
+    batchItems,
+    '2026-12-26T00:04:10Z',
+    { ...batchOpts, expected_partition_rev: state.partition_rev },
+  )
+  assert.equal(batchMismatch.mutated, false)
+  assert.equal(batchMismatch.result.ok, false)
+  assert.equal(batchMismatch.result.conflict_code, 'operation_payload_mismatch')
+
+  // 4. Pin then Unpin D1@1
+  const revBeforePin = state.partition_rev
+  const pinInput = {
+    reviewer: 'owner',
+    owner_operation_id: 'own-pin-d1',
+    expected_partition_rev: revBeforePin,
+    expected_pinned: null,
+    action: 'pin' as const,
+    id: d1Id,
+    rev: 1,
+  }
+  const pin1 = applyOwnerPin(state, pinInput, '2026-12-26T00:05:00Z')
+  assert.equal(pin1.response.ok, true)
+  state = pin1.state
+  const pinReplay = applyOwnerPin(state, pinInput, '2026-12-26T00:05:05Z')
+  assert.equal(pinReplay.response.ok, true)
+  assert.equal(pinReplay.response.replayed, true)
+  const pinMismatch = applyOwnerPin(
+    state,
+    { ...pinInput, expected_partition_rev: state.partition_rev },
+    '2026-12-26T00:05:10Z',
+  )
+  assert.equal(pinMismatch.response.ok, false)
+  assert.equal(pinMismatch.response.conflict_code, 'operation_payload_mismatch')
+
+  const revBeforeUnpin = state.partition_rev
+  const unpinInput = {
+    reviewer: 'owner',
+    owner_operation_id: 'own-unpin-d1',
+    expected_partition_rev: revBeforeUnpin,
+    expected_pinned: { id: d1Id, rev: 1 },
+    action: 'unpin' as const,
+  }
+  const unpin1 = applyOwnerPin(state, unpinInput, '2026-12-26T00:06:00Z')
+  assert.equal(unpin1.response.ok, true)
+  state = unpin1.state
+  const unpinReplay = applyOwnerPin(state, unpinInput, '2026-12-26T00:06:05Z')
+  assert.equal(unpinReplay.response.ok, true)
+  assert.equal(unpinReplay.response.replayed, true)
+  const unpinMismatch = applyOwnerPin(
+    state,
+    { ...unpinInput, expected_partition_rev: state.partition_rev },
+    '2026-12-26T00:06:10Z',
+  )
+  assert.equal(unpinMismatch.response.ok, false)
+  assert.equal(unpinMismatch.response.conflict_code, 'operation_payload_mismatch')
+
+  // 5. Correct D1@1
+  const revBeforeCorrect = state.partition_rev
+  const impCorr = computeOwnerImpact(state, {
+    reviewer: 'owner',
+    expected_partition_rev: revBeforeCorrect,
+    id: d1Id,
+    rev: 1,
+    intent: 'correct',
+  })
+  assert.equal(impCorr.ok, true)
+  const corrInput = {
+    reviewer: 'owner',
+    owner_operation_id: 'own-correct-d1',
+    expected_partition_rev: revBeforeCorrect,
+    id: d1Id,
+    expected_target_rev: 1,
+    expected_impact_fingerprint: impCorr.preview.impact_fingerprint,
+    reason: 'Refine alpha wording',
+    patch: { text: 'Alpha choice v2', basis: 'Audit-2', root_source_ids: ['AUDIT-2'] },
+  }
+  const corr1 = applyOwnerCorrect(state, corrInput, '2026-12-26T00:07:00Z')
+  assert.equal(corr1.response.ok, true)
+  state = corr1.state
+  const corrReplay = applyOwnerCorrect(state, corrInput, '2026-12-26T00:07:05Z')
+  assert.equal(corrReplay.response.ok, true)
+  assert.equal(corrReplay.response.replayed, true)
+  const corrMismatch = applyOwnerCorrect(
+    state,
+    { ...corrInput, expected_partition_rev: state.partition_rev },
+    '2026-12-26T00:07:10Z',
+  )
+  assert.equal(corrMismatch.response.ok, false)
+  assert.equal(corrMismatch.response.conflict_code, 'operation_payload_mismatch')
+
+  // 6. Withdraw D1@1
+  const revBeforeWithdraw = state.partition_rev
+  const impW = computeOwnerImpact(state, {
+    reviewer: 'owner',
+    expected_partition_rev: revBeforeWithdraw,
+    id: d1Id,
+    rev: 1,
+    intent: 'withdraw',
+  })
+  assert.equal(impW.ok, true)
+  const withdrawInput = {
+    reviewer: 'owner',
+    owner_operation_id: 'own-withdraw-d1',
+    expected_partition_rev: revBeforeWithdraw,
+    id: d1Id,
+    expected_target_rev: 1,
+    expected_impact_fingerprint: impW.preview.impact_fingerprint,
+    reason: 'Retire alpha',
+  }
+  const w1 = applyOwnerWithdraw(state, withdrawInput, '2026-12-26T00:08:00Z')
+  assert.equal(w1.response.ok, true)
+  state = w1.state
+  const wReplay = applyOwnerWithdraw(state, withdrawInput, '2026-12-26T00:08:05Z')
+  assert.equal(wReplay.response.ok, true)
+  assert.equal(wReplay.response.replayed, true)
+  const wMismatch = applyOwnerWithdraw(
+    state,
+    { ...withdrawInput, expected_partition_rev: state.partition_rev },
+    '2026-12-26T00:08:10Z',
+  )
+  assert.equal(wMismatch.response.ok, false)
+  assert.equal(wMismatch.response.conflict_code, 'operation_payload_mismatch')
+
+  // Export bundle validation passes on the complete multi-action state
+  const validated = validateBundle({
+    schema_version: '0.1.5',
+    exported_at: '2026-12-26T00:10:00Z',
+    scopes: { global: false, project_ids: ['demo-idem'], personal_actor_ids: [] },
+    projects: [{ project_id: 'demo-idem' }],
+    partitions: { projects: { 'demo-idem': state }, personal: {} },
+  })
+  assert.equal(validated.ok, true, validated.ok ? undefined : validated.message)
 })
 
 test('purity guard: core/policy.ts and core/reduce.ts contain no disk I/O or wall-clock calls', () => {
