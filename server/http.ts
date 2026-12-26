@@ -264,8 +264,10 @@ function sanitizeServerBinding(binding: BindingContext): BindingContext {
       ? { bound_project_id: binding.bound_project_id }
       : {}),
     ...(binding.session_role !== undefined ? { session_role: binding.session_role } : {}),
-    ...(verifiedMain ? { main_session_verified: true } : {}),
-    ...(isBackground ? { is_background: true } : {}),
+    ...(binding.main_session_verified !== undefined
+      ? { main_session_verified: verifiedMain }
+      : {}),
+    ...(binding.is_background !== undefined ? { is_background: isBackground } : {}),
     ...(binding.allow_global_fallback !== undefined
       ? { allow_global_fallback: binding.allow_global_fallback }
       : {}),
@@ -916,6 +918,25 @@ export async function createCoreHttpServer(
       } catch {
         targetPersonalActorId = undefined
       }
+      // Preload authorized linked project partition (if any) so personal
+      // linked_event_id verification and cursor revision checks stay snapshot-consistent.
+      const rawLinkedPid =
+        typeof rawTarget['project_id'] === 'string' && rawTarget['project_id'].trim().length > 0
+          ? rawTarget['project_id'].trim()
+          : typeof binding.bound_project_id === 'string' && binding.bound_project_id.trim().length > 0
+            ? binding.bound_project_id.trim()
+            : undefined
+      if (
+        rawLinkedPid !== undefined &&
+        (binding.bound_project_id === undefined || binding.bound_project_id === rawLinkedPid)
+      ) {
+        try {
+          targetProjectId = assertValidPartitionId(rawLinkedPid, 'project_id')
+          keys.push({ space: 'project', project_id: targetProjectId })
+        } catch {
+          targetProjectId = undefined
+        }
+      }
     }
 
     const snap = await store.openReadSnapshot(keys, { readAt: nowFn() })
@@ -924,8 +945,8 @@ export async function createCoreHttpServer(
       let projectRegistered: boolean | undefined
       let projectState: PartitionState | undefined
 
-      if (isPlainObject(rawTarget) && rawTarget['space'] === 'project') {
-        if (targetProjectId !== undefined && Object.hasOwn(snap.registry.projects, targetProjectId)) {
+      if (targetProjectId !== undefined) {
+        if (Object.hasOwn(snap.registry.projects, targetProjectId)) {
           const regEntry = snap.registry.projects[targetProjectId]
           projectRegistered = regEntry !== undefined && regEntry.paths.length > 0
           if (projectRegistered) {
@@ -937,6 +958,8 @@ export async function createCoreHttpServer(
         } else {
           projectRegistered = false
         }
+      } else if (isPlainObject(rawTarget) && rawTarget['space'] === 'project') {
+        projectRegistered = false
       }
 
       let personalState: PartitionState | undefined

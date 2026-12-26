@@ -57,6 +57,7 @@ export const SESSION_ROLE_ENV_VAR = 'LETHEMNESIS_SESSION_ROLE' as const
 export const MAIN_SESSION_VERIFIED_ENV_VAR = 'LETHEMNESIS_MAIN_SESSION_VERIFIED' as const
 export const IS_BACKGROUND_ENV_VAR = 'LETHEMNESIS_IS_BACKGROUND' as const
 export const ALLOW_GLOBAL_FALLBACK_ENV_VAR = 'LETHEMNESIS_ALLOW_GLOBAL_FALLBACK' as const
+export const BRIDGE_PARENT_CONTEXT_ENV_VAR = 'AGENT_BRIDGE_PARENT_CONTEXT' as const
 
 export interface BindingEnvConfig {
   readonly dataDir: string
@@ -86,6 +87,17 @@ function requireNonEmptyEnvString(value: string | undefined, varName: string): s
     throw new Error(`${varName} contains invalid control characters`)
   }
   return value.trim()
+}
+
+function parseOptionalStrictBooleanEnv(
+  value: string | undefined,
+  varName: string,
+): boolean | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  if (trimmed === '1') return true
+  if (trimmed === '0') return false
+  throw new Error(`${varName} must be "1" or "0" when set`)
 }
 
 export function parseBindingConfigFromEnv(
@@ -133,28 +145,37 @@ export function parseBindingConfigFromEnv(
 
   let sessionRole: SessionRole | undefined
   const rawSessionRole = env[SESSION_ROLE_ENV_VAR]
-  if (rawSessionRole !== undefined && rawSessionRole.trim().length > 0) {
+  if (rawSessionRole !== undefined) {
     const trimmedRole = rawSessionRole.trim()
     if (!SESSION_ROLE_SET.has(trimmedRole)) {
       throw new Error(
-        `Invalid ${SESSION_ROLE_ENV_VAR} "${trimmedRole}"; expected main, subagent, worker, or unknown`,
+        `${SESSION_ROLE_ENV_VAR} must be one of: ${SESSION_ROLES.join(', ')}`,
       )
     }
     sessionRole = trimmedRole as SessionRole
   }
 
-  const isBackground = env[IS_BACKGROUND_ENV_VAR]?.trim() === '1'
-  // Background/non-main sessions can NEVER hold main_session_verified=true.
+  const backgroundFlag = parseOptionalStrictBooleanEnv(
+    env[IS_BACKGROUND_ENV_VAR],
+    IS_BACKGROUND_ENV_VAR,
+  )
+  const mainFlag = parseOptionalStrictBooleanEnv(
+    env[MAIN_SESSION_VERIFIED_ENV_VAR],
+    MAIN_SESSION_VERIFIED_ENV_VAR,
+  )
+  const allowGlobalFallback = parseOptionalStrictBooleanEnv(
+    env[ALLOW_GLOBAL_FALLBACK_ENV_VAR],
+    ALLOW_GLOBAL_FALLBACK_ENV_VAR,
+  )
+  // AGENT_BRIDGE_PARENT_CONTEXT=worker is strictly a write-denial signal; its
+  // absence never proves that the current session is a trusted main session.
+  const bridgeWorker =
+    env[BRIDGE_PARENT_CONTEXT_ENV_VAR]?.trim().toLowerCase() === 'worker'
+  const isBackground = bridgeWorker ? true : backgroundFlag
   const mainSessionVerified =
-    !isBackground &&
-    sessionRole === 'main' &&
-    env[MAIN_SESSION_VERIFIED_ENV_VAR]?.trim() === '1'
-
-  const rawAllowGlobalFallback = env[ALLOW_GLOBAL_FALLBACK_ENV_VAR]
-  const allowGlobalFallback =
-    rawAllowGlobalFallback !== undefined && rawAllowGlobalFallback.trim() === '0'
-      ? false
-      : undefined
+    mainFlag === undefined
+      ? undefined
+      : mainFlag && isBackground !== true && sessionRole === 'main'
 
   return {
     dataDir,
@@ -166,8 +187,8 @@ export function parseBindingConfigFromEnv(
     ...(workspaceDir !== undefined ? { workspace_dir: workspaceDir } : {}),
     allow_unpinned_projects: allowUnpinnedProjects,
     ...(sessionRole !== undefined ? { session_role: sessionRole } : {}),
-    ...(mainSessionVerified ? { main_session_verified: true } : {}),
-    ...(isBackground ? { is_background: true } : {}),
+    ...(mainSessionVerified !== undefined ? { main_session_verified: mainSessionVerified } : {}),
+    ...(isBackground !== undefined ? { is_background: isBackground } : {}),
     ...(allowGlobalFallback !== undefined ? { allow_global_fallback: allowGlobalFallback } : {}),
   }
 }
@@ -211,8 +232,10 @@ export async function resolveEffectiveBinding(
     producer: config.producer,
     ...(boundProjectId !== undefined ? { bound_project_id: boundProjectId } : {}),
     ...(config.session_role !== undefined ? { session_role: config.session_role } : {}),
-    ...(verifiedMain ? { main_session_verified: true } : {}),
-    ...(isBackground ? { is_background: true } : {}),
+    ...(config.main_session_verified !== undefined
+      ? { main_session_verified: verifiedMain }
+      : {}),
+    ...(config.is_background !== undefined ? { is_background: isBackground } : {}),
     ...(config.allow_global_fallback !== undefined
       ? { allow_global_fallback: config.allow_global_fallback }
       : {}),

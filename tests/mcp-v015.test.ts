@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -11,14 +13,19 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { createStore } from '../core/store.ts'
 import {
   ALLOW_GLOBAL_FALLBACK_ENV_VAR,
+  ALLOW_UNPINNED_PROJECTS_ENV_VAR,
+  BRIDGE_PARENT_CONTEXT_ENV_VAR,
   IS_BACKGROUND_ENV_VAR,
   MAIN_SESSION_VERIFIED_ENV_VAR,
   PUBLISHED_MCP_TOOLS,
   SESSION_ROLE_ENV_VAR,
+  parseBindingConfigFromEnv,
+  resolveEffectiveBinding,
   validateMcpToolArgs,
 } from '../mcp/stdio.ts'
 import { probeDaemon, stopDaemon } from '../server/start.ts'
 
+const execFileAsync = promisify(execFile)
 const STDIO_SCRIPT = fileURLToPath(new URL('../mcp/stdio.ts', import.meta.url))
 
 interface ConnectedClient {
@@ -549,6 +556,627 @@ test('H01 & batch get: verified main session writes working_plan, unverified/sub
     const directJson = (await directInvalid.json()) as Record<string, unknown>
     assert.equal(directJson['error'], 'needs_input')
     assert.equal(directJson['field_path'], 'query.mode')
+  } finally {
+    await Promise.all(clients.map((c) => c.close()))
+    await stopDaemon(dataDir).catch(() => {})
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('H01 env parsing & Bridge worker guard: strict 0/1 booleans, explicit false, invalid rejection, and AGENT_BRIDGE_PARENT_CONTEXT=worker denial', async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'lethemnesis-mcp-v015-envguard-'))
+  const wsDir = path.join(dataDir, 'proj-guard')
+  const clients: ConnectedClient[] = []
+  try {
+    const store = createStore({ dataDir })
+    await store.registerProject({
+      project_id: 'demo-guard',
+      paths: [wsDir],
+      now: '2026-12-26T00:00:00Z',
+    })
+
+    const baseEnv: NodeJS.ProcessEnv = {
+      LETHEMNESIS_TEST_MODE: '1',
+      LETHEMNESIS_DATA_DIR: dataDir,
+      LETHEMNESIS_ACTOR_ID: 'actor-guard',
+      LETHEMNESIS_HOST: 'dsh',
+      LETHEMNESIS_INSTANCE: 'guard-inst-1',
+      LETHEMNESIS_PRODUCER: 'agent_direct',
+    }
+
+    // 1. Explicit "0" values preserve false; unset defaults remain undefined (absence of worker env never proves main)
+    const explicit = parseBindingConfigFromEnv({
+      ...baseEnv,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '1',
+      [IS_BACKGROUND_ENV_VAR]: '0',
+      [ALLOW_GLOBAL_FALLBACK_ENV_VAR]: '0',
+    })
+    assert.equal(explicit.session_role, 'main')
+    assert.equal(explicit.main_session_verified, true)
+    assert.equal(explicit.is_background, false)
+    assert.equal(explicit.allow_global_fallback, false)
+
+    const effectiveExplicit = await resolveEffectiveBinding(explicit, store)
+    assert.equal(effectiveExplicit.session_role, 'main')
+    assert.equal(effectiveExplicit.main_session_verified, true)
+    assert.equal(effectiveExplicit.is_background, false)
+    assert.equal(effectiveExplicit.allow_global_fallback, false)
+
+    const explicitUnverified = parseBindingConfigFromEnv({
+      ...baseEnv,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '0',
+    })
+    assert.equal(explicitUnverified.main_session_verified, false)
+    assert.equal((await resolveEffectiveBinding(explicitUnverified, store)).main_session_verified, false)
+
+    const defaults = parseBindingConfigFromEnv(baseEnv)
+    assert.equal(defaults.session_role, undefined)
+    assert.equal(defaults.main_session_verified, undefined)
+    assert.equal(defaults.is_background, undefined)
+    assert.equal(defaults.allow_global_fallback, undefined)
+
+    // 2. Non-0/1 boolean strings and invalid/empty session roles throw cleanly
+    for (const badPatch of [
+      { [IS_BACKGROUND_ENV_VAR]: 'yes' },
+      { [IS_BACKGROUND_ENV_VAR]: 'false' },
+      { [IS_BACKGROUND_ENV_VAR]: '' },
+      { [MAIN_SESSION_VERIFIED_ENV_VAR]: 'true' },
+      { [ALLOW_GLOBAL_FALLBACK_ENV_VAR]: 'yes' },
+      { [SESSION_ROLE_ENV_VAR]: 'root' },
+      { [SESSION_ROLE_ENV_VAR]: '' },
+    ]) {
+      assert.throws(() => parseBindingConfigFromEnv({ ...baseEnv, ...badPatch }), JSON.stringify(badPatch))
+    }
+
+    // 3. Real stdio child process refuses startup with invalid background boolean and emits zero stdout
+    let childFailed = false
+    try {
+      await execFileAsync(process.execPath, [STDIO_SCRIPT], {
+        env: makeEnv({
+          LETHEMNESIS_DATA_DIR: dataDir,
+          LETHEMNESIS_ACTOR_ID: 'actor-guard',
+          LETHEMNESIS_HOST: 'dsh',
+          LETHEMNESIS_INSTANCE: 'bad-bg-1',
+          [IS_BACKGROUND_ENV_VAR]: 'yes',
+        }),
+        timeout: 10_000,
+      })
+    } catch (err) {
+      childFailed = true
+      const e = err as { code?: number; stdout?: string; stderr?: string }
+      assert.notEqual(e.code, 0)
+      assert.equal(e.stdout ?? '', '')
+      assert.match(e.stderr ?? '', /LETHEMNESIS_IS_BACKGROUND/)
+    }
+    assert.equal(childFailed, true)
+    assert.equal(await probeDaemon(dataDir), null)
+
+    // 4. AGENT_BRIDGE_PARENT_CONTEXT=worker overrides main-session flags into background write-denial
+    const workerCfg = parseBindingConfigFromEnv({
+      ...baseEnv,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '1',
+      [IS_BACKGROUND_ENV_VAR]: '0',
+      [BRIDGE_PARENT_CONTEXT_ENV_VAR]: 'worker',
+    })
+    assert.equal(workerCfg.is_background, true)
+    assert.equal(workerCfg.main_session_verified, false)
+
+    // Seed one readable record from verified main so worker can verify read-only isolation
+    const mainClient = await connectClient({
+      LETHEMNESIS_DATA_DIR: dataDir,
+      LETHEMNESIS_ACTOR_ID: 'actor-main',
+      LETHEMNESIS_HOST: 'agy',
+      LETHEMNESIS_INSTANCE: 'guard-main-1',
+      LETHEMNESIS_WORKSPACE_DIR: wsDir,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '1',
+      [IS_BACKGROUND_ENV_VAR]: '0',
+    })
+    clients.push(mainClient)
+
+    const seedRes = parseResultJson(
+      await mainClient.client.callTool({
+        name: 'propose',
+        arguments: {
+          target: { space: 'project', project_id: 'demo-guard' },
+          operation_id: 'op-seed-main',
+          change: {
+            kind: 'working_plan',
+            stage: 'general',
+            topic: 'guard.topic',
+            conditions: { environment: 'test', build: '10' },
+            text: 'Main session trial plan',
+            next_step: 'Verify bridge worker isolation',
+            basis: 'Spec H01',
+            root_source_ids: ['H01'],
+            based_on: [],
+            change_reason: 'Initial plan',
+          },
+        },
+      }),
+    )
+    assert.equal(seedRes['status'], 'recorded')
+
+    const bridgeWorkerClient = await connectClient({
+      LETHEMNESIS_DATA_DIR: dataDir,
+      LETHEMNESIS_ACTOR_ID: 'actor-bridge',
+      LETHEMNESIS_HOST: 'codex',
+      LETHEMNESIS_INSTANCE: 'bridge-worker-1',
+      LETHEMNESIS_WORKSPACE_DIR: wsDir,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '1',
+      [IS_BACKGROUND_ENV_VAR]: '0',
+      [BRIDGE_PARENT_CONTEXT_ENV_VAR]: 'worker',
+    })
+    clients.push(bridgeWorkerClient)
+
+    // Bridge worker must fail closed on both working_plan and ordinary writes with zero mutation
+    for (const [opId, change] of [
+      [
+        'op-bridge-plan',
+        {
+          kind: 'working_plan',
+          stage: 'general',
+          topic: 'guard.blocked',
+          conditions: {},
+          text: 'Must be denied',
+          next_step: 'Never written',
+          basis: 'B-1',
+          root_source_ids: ['B-1'],
+          based_on: [],
+          change_reason: 'Attempt from bridge worker',
+        },
+      ],
+      [
+        'op-bridge-progress',
+        {
+          kind: 'progress',
+          stage: 'implemented',
+          topic: 'guard.blocked',
+          text: 'Must also be denied',
+          basis: 'B-2',
+          root_source_ids: ['B-2'],
+        },
+      ],
+    ] as const) {
+      const denied = await bridgeWorkerClient.client.callTool({
+        name: 'propose',
+        arguments: {
+          target: { space: 'project', project_id: 'demo-guard' },
+          operation_id: opId,
+          change,
+        },
+      })
+      assert.notEqual(denied.isError, true, opId)
+      assert.equal(parseResultJson(denied)['error'], 'unavailable', opId)
+    }
+
+    // Bridge worker cannot read global or personal, but can read its bound project
+    assert.equal(
+      parseResultJson(
+        await bridgeWorkerClient.client.callTool({
+          name: 'search',
+          arguments: { target: { space: 'global' }, query: { mode: 'filter' } },
+        }),
+      )['error'],
+      'unbound',
+    )
+    assert.equal(
+      parseResultJson(
+        await bridgeWorkerClient.client.callTool({
+          name: 'search',
+          arguments: { target: { space: 'personal' }, query: { mode: 'filter' } },
+        }),
+      )['error'],
+      'unbound',
+    )
+    const workerProjectRead = parseResultJson(
+      await bridgeWorkerClient.client.callTool({
+        name: 'search',
+        arguments: {
+          target: { space: 'project', project_id: 'demo-guard' },
+          query: { mode: 'filter', kinds: ['working_plan'] },
+        },
+      }),
+    )
+    assert.equal((workerProjectRead['items'] as unknown[]).length, 1)
+
+    const part = await store.loadPartition({ space: 'project', project_id: 'demo-guard' })
+    assert.equal(part.records.length, 1)
+    assert.equal(Object.keys(part.operations).length, 1)
+  } finally {
+    await Promise.all(clients.map((c) => c.close()))
+    await stopDaemon(dataDir).catch(() => {})
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('I01-I06, W03, W06 & L01 real stdio MCP E2E against merged read-core: handoff, scope_summary, filter/CJK/cursor, batch get, brief, and unpinned handoff restriction', async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'lethemnesis-mcp-v015-read-e2e-'))
+  const wsDir = path.join(dataDir, 'proj-e2e')
+  const clients: ConnectedClient[] = []
+  try {
+    const store = createStore({ dataDir })
+    await store.registerProject({
+      project_id: 'demo-e2e',
+      paths: [wsDir],
+      now: '2026-12-26T00:00:00Z',
+    })
+
+    const target = { space: 'project', project_id: 'demo-e2e' } as const
+
+    const mainA = await connectClient({
+      LETHEMNESIS_DATA_DIR: dataDir,
+      LETHEMNESIS_ACTOR_ID: 'actor-a',
+      LETHEMNESIS_HOST: 'agy',
+      LETHEMNESIS_INSTANCE: 'e2e-main-a',
+      LETHEMNESIS_WORKSPACE_DIR: wsDir,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '1',
+      [IS_BACKGROUND_ENV_VAR]: '0',
+    })
+    clients.push(mainA)
+
+    const callOk = async (conn: ConnectedClient, name: 'brief' | 'search' | 'get' | 'propose', args: Record<string, unknown>) => {
+      const res = await conn.client.callTool({ name, arguments: args })
+      assert.notEqual(res.isError, true, `${name} returned isError: ${JSON.stringify(res)}`)
+      return parseResultJson(res)
+    }
+
+    // 1. Write complete & incomplete tested observations, working plans, explicit blockers, and CJK test records
+    const obsComplete = await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-obs-complete',
+      change: {
+        kind: 'observation',
+        stage: 'tested',
+        topic: 'storage.format',
+        conditions: { environment: 'test', build: '42' },
+        text: '构建42的导入功能完全兼容，未来测试通过',
+        basis: 'CI run 42',
+        root_source_ids: ['CI-42'],
+      },
+    })
+    assert.equal(obsComplete['status'], 'recorded')
+
+    const obsIncomplete = await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-obs-incomplete',
+      change: {
+        kind: 'observation',
+        stage: 'tested',
+        topic: 'storage.format',
+        conditions: { environment: 'staging' },
+        text: 'Staging check without build number',
+        basis: 'CI run staging',
+        root_source_ids: ['CI-STG'],
+      },
+    })
+    assert.equal(obsIncomplete['status'], 'recorded')
+
+    const planCurrent = await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-plan-current',
+      change: {
+        kind: 'working_plan',
+        stage: 'general',
+        topic: 'storage.format',
+        conditions: { environment: 'staging', build: '43' },
+        text: 'Evaluate format C on staging build 43',
+        next_step: 'Run cross-client restore matrix',
+        basis: 'Spec S-2',
+        root_source_ids: ['S-2'],
+        based_on: [],
+        change_reason: 'Start staging trial',
+        valid_until: '2027-06-01T00:00:00Z',
+      },
+    })
+    assert.equal(planCurrent['status'], 'recorded')
+
+    // Explicit blocker toggle: true -> false -> new op true (W06)
+    await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-blk-1',
+      change: {
+        kind: 'progress',
+        stage: 'general',
+        topic: 'storage.format',
+        conditions: { environment: 'staging', blocked: true },
+        text: 'Initial blocker',
+        basis: 'BLK-1',
+        root_source_ids: ['BLK-1'],
+      },
+    })
+    await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-blk-2',
+      change: {
+        kind: 'progress',
+        stage: 'general',
+        topic: 'storage.format',
+        conditions: { environment: 'staging', blocked: false },
+        text: 'Blocker cleared',
+        basis: 'BLK-2',
+        root_source_ids: ['BLK-2'],
+      },
+    })
+    const blkFinal = await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-blk-3',
+      change: {
+        kind: 'progress',
+        stage: 'general',
+        topic: 'storage.format',
+        conditions: { environment: 'staging', blocked: true },
+        text: 'Re-blocked on staging fixture',
+        basis: 'BLK-3',
+        root_source_ids: ['BLK-3'],
+      },
+    })
+    assert.equal(blkFinal['status'], 'recorded')
+
+    // Confirm real read-core & brief-core are loaded (not provisional)
+    const daemon = await probeDaemon(dataDir)
+    assert.ok(daemon)
+    const health = (await (await fetch(`${daemon.baseUrl}/health`)).json()) as {
+      provisional_providers: { read: boolean; brief: boolean; transfer: boolean }
+    }
+    assert.deepEqual(health.provisional_providers, { read: false, brief: false, transfer: false })
+
+    // Propose & approve a global preference + two project decisions, then pin the older one via review HTTP API
+    const globalPrefProp = await callOk(mainA, 'propose', {
+      target: { space: 'global' },
+      operation_id: 'op-global-pref',
+      change: {
+        kind: 'preference',
+        stage: 'general',
+        topic: 'style.concise',
+        text: 'Keep responses concise and evidence-backed',
+        basis: 'Owner rule',
+        root_source_ids: ['RULE-1'],
+      },
+    })
+    assert.equal(globalPrefProp['status'], 'pending')
+
+    const dec1Prop = await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-dec-1',
+      change: {
+        kind: 'decision',
+        stage: 'planned',
+        topic: 'storage.format',
+        conditions: { environment: 'test', build: '42' },
+        text: 'Use pinned format baseline D1',
+        basis: 'ADR-1',
+        root_source_ids: ['ADR-1'],
+      },
+    })
+    assert.equal(dec1Prop['status'], 'pending')
+
+    // Approve both via loopback review API with CSRF token
+    const html = await (await fetch(`${daemon.baseUrl}/`)).text()
+    const csrfMatch = /name="lethemnesis-csrf"\s+content="([^"]+)"/.exec(html)
+    assert.ok(csrfMatch?.[1])
+    const csrfToken = csrfMatch[1]
+    const postReview = async (route: string, body: Record<string, unknown>) => {
+      const resp = await fetch(`${daemon.baseUrl}${route}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: daemon.baseUrl,
+          'X-Lethemnesis-Token': csrfToken,
+        },
+        body: JSON.stringify(body),
+      })
+      assert.equal(resp.status, 200, `${route} status=${resp.status}`)
+      return (await resp.json()) as Record<string, unknown>
+    }
+
+    await postReview('/api/review/decide', {
+      partition_key: { space: 'global' },
+      proposal_id: globalPrefProp['id'],
+      action: 'approve',
+      expected_candidate_rev: 1,
+      reviewer: 'local-owner',
+      owner_operation_id: 'own-app-pref',
+    })
+    const dec1Approved = await postReview('/api/review/decide', {
+      partition_key: target,
+      proposal_id: dec1Prop['id'],
+      action: 'approve',
+      expected_candidate_rev: 1,
+      reviewer: 'local-owner',
+      owner_operation_id: 'own-app-dec1',
+    })
+    const dec1Id = (dec1Approved['result'] as { record_id: string }).record_id
+    assert.ok(typeof dec1Id === 'string' && dec1Id.length > 0)
+    const revState = (await (await fetch(`${daemon.baseUrl}/api/review/state`)).json()) as {
+      partition_revs: Record<string, number>
+    }
+    await postReview('/api/review/pin', {
+      partition_key: target,
+      owner_operation_id: 'own-pin-dec1',
+      expected_partition_rev: revState.partition_revs['project:demo-e2e'],
+      expected_pinned: null,
+      action: 'pin',
+      id: dec1Id,
+      rev: 1,
+    })
+
+    // 2. Real MCP handoff: five slots, explicit conditions_incomplete false & true, latest blocker R6
+    const handoff = await callOk(mainA, 'search', { target, query: { mode: 'handoff' } })
+    assert.equal(handoff['coverage'], 'handoff_slots')
+    const slots = handoff['slots'] as Record<string, Array<{ id: string; rev: number }>>
+    assert.equal(slots['current_plans']?.[0]?.id, planCurrent['id'])
+    assert.equal(slots['blockers']?.[0]?.id, blkFinal['id'])
+    assert.equal(slots['decisions']?.[0]?.id, dec1Id)
+    const handoffItems = handoff['items'] as Array<Record<string, unknown>>
+    const hComplete = handoffItems.find((i) => i['id'] === obsComplete['id'])
+    const hIncomplete = handoffItems.find((i) => i['id'] === obsIncomplete['id'])
+    assert.strictEqual(hComplete?.['conditions_incomplete'], false)
+    assert.strictEqual(hIncomplete?.['conditions_incomplete'], true)
+
+    // 3. Real MCP scope_summary
+    const dir = await callOk(mainA, 'search', { target, query: { mode: 'scope_summary', limit: 12 } })
+    assert.equal(dir['coverage'], 'topic_directory')
+    assert.ok((dir['items'] as unknown[]).length >= 5)
+
+    // 4. Real MCP filter: CJK mixed identifier recall + negation guard + cursor pagination + cross-actor denial + post-write stale_cursor
+    const cjkMixed = await callOk(mainA, 'search', {
+      target,
+      query: { mode: 'filter', terms: '构建42导入兼容', match: 'cjk' },
+    })
+    assert.deepEqual(
+      (cjkMixed['items'] as Array<{ id: string; match_kind: string }>).map((i) => [i.id, i.match_kind]),
+      [[obsComplete['id'], 'cjk_candidate']],
+    )
+    const cjkNegGuard = await callOk(mainA, 'search', {
+      target,
+      query: { mode: 'filter', terms: '未通过', match: 'cjk' },
+    })
+    assert.equal((cjkNegGuard['items'] as unknown[]).length, 0)
+    assert.equal(cjkNegGuard['stop_reason'], 'no_match_in_scope')
+
+    // Invalid limit=13 & 9 refs rejected with needs_input
+    const badLimit = await callOk(mainA, 'search', { target, query: { mode: 'filter', limit: 13 } })
+    assert.equal(badLimit['error'], 'needs_input')
+    assert.equal(badLimit['field_path'], 'query.limit')
+    const nineRefs = await callOk(mainA, 'get', {
+      target,
+      refs: Array.from({ length: 9 }, (_, i) => ({ id: `R${i + 1}`, rev: 1 })),
+    })
+    assert.equal(nineRefs['error'], 'needs_input')
+    assert.equal(nineRefs['field_path'], 'refs')
+
+    // Pagination + cross-actor cursor denial + post-write stale_cursor
+    const page1 = await callOk(mainA, 'search', { target, query: { mode: 'filter', limit: 2 } })
+    assert.ok(typeof page1['next_cursor'] === 'string' && (page1['next_cursor'] as string).length > 0)
+    const cursor1 = page1['next_cursor'] as string
+
+    const mainB = await connectClient({
+      LETHEMNESIS_DATA_DIR: dataDir,
+      LETHEMNESIS_ACTOR_ID: 'actor-b',
+      LETHEMNESIS_HOST: 'codex',
+      LETHEMNESIS_INSTANCE: 'e2e-main-b',
+      LETHEMNESIS_WORKSPACE_DIR: wsDir,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '1',
+      [IS_BACKGROUND_ENV_VAR]: '0',
+    })
+    clients.push(mainB)
+    const crossActorCursor = await callOk(mainB, 'search', {
+      target,
+      query: { mode: 'filter', limit: 2, cursor: cursor1 },
+    })
+    assert.equal(crossActorCursor['error'], 'needs_input')
+    assert.equal(crossActorCursor['field_path'], 'query.cursor')
+
+    const page2 = await callOk(mainA, 'search', {
+      target,
+      query: { mode: 'filter', limit: 2, cursor: cursor1 },
+    })
+    assert.ok(Array.isArray(page2['items']) && (page2['items'] as unknown[]).length > 0)
+
+    // Write two policy-valid near-budget records (also bumps partition_rev to test stale_cursor!)
+    const big1 = await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-big-1',
+      change: {
+        kind: 'progress',
+        stage: 'implemented',
+        topic: 'batch.budget.1',
+        conditions: { environment: 'test', build: 'b1' },
+        text: 'T'.repeat(2654),
+        basis: 'B'.repeat(1700),
+        next_step: 'N'.repeat(500),
+        root_source_ids: ['BIG-1'],
+      },
+    })
+    const big2 = await callOk(mainA, 'propose', {
+      target,
+      operation_id: 'op-big-2',
+      change: {
+        kind: 'progress',
+        stage: 'implemented',
+        topic: 'batch.budget.2',
+        conditions: { environment: 'test', build: 'b2' },
+        text: 'T'.repeat(2654),
+        basis: 'B'.repeat(1700),
+        next_step: 'N'.repeat(500),
+        root_source_ids: ['BIG-2'],
+      },
+    })
+    assert.equal(big1['status'], 'recorded')
+    assert.equal(big2['status'], 'recorded')
+
+    const afterWriteCursor = await callOk(mainA, 'search', {
+      target,
+      query: { mode: 'filter', limit: 2, cursor: cursor1 },
+    })
+    assert.equal(afterWriteCursor['error'], 'stale_cursor')
+    assert.equal(afterWriteCursor['restart_from_first_page'], true)
+
+    // 5. Real MCP batch get: boundary pair converges via single_only_refs and single get reads full text
+    const batchPair = await callOk(mainA, 'get', {
+      target,
+      refs: [
+        { id: big1['id'] as string, rev: 1 },
+        { id: big2['id'] as string, rev: 1 },
+      ],
+    })
+    assert.equal(batchPair['truncated'], true)
+    assert.equal(batchPair['stop_reason'], 'byte_limit')
+    assert.deepEqual(batchPair['single_only_refs'], [
+      { id: big1['id'] as string, rev: 1 },
+      { id: big2['id'] as string, rev: 1 },
+    ])
+    for (const ref of batchPair['single_only_refs'] as Array<{ id: string; rev: number }>) {
+      const single = await callOk(mainA, 'get', { target, id: ref.id, rev: ref.rev })
+      const item = single['item'] as Record<string, unknown>
+      assert.equal((item['text'] as string).length, 2654)
+      assert.equal('summary_truncated' in item, false)
+    }
+
+    // 6. Real MCP brief (L01): main gets global preference + pinned decision; allow_global_fallback=0 omits global preference
+    const mainBrief = await callOk(mainA, 'brief', { target })
+    assert.match(mainBrief['text'] as string, /Keep responses concise/)
+    assert.match(mainBrief['text'] as string, /Use pinned format baseline D1/)
+
+    const noGlobalClient = await connectClient({
+      LETHEMNESIS_DATA_DIR: dataDir,
+      LETHEMNESIS_ACTOR_ID: 'actor-local',
+      LETHEMNESIS_HOST: 'dsh',
+      LETHEMNESIS_INSTANCE: 'e2e-no-global',
+      LETHEMNESIS_WORKSPACE_DIR: wsDir,
+      [SESSION_ROLE_ENV_VAR]: 'main',
+      [MAIN_SESSION_VERIFIED_ENV_VAR]: '1',
+      [IS_BACKGROUND_ENV_VAR]: '0',
+      [ALLOW_GLOBAL_FALLBACK_ENV_VAR]: '0',
+    })
+    clients.push(noGlobalClient)
+    const noGlobalBrief = await callOk(noGlobalClient, 'brief', { target })
+    assert.doesNotMatch(noGlobalBrief['text'] as string, /Keep responses concise/)
+    assert.match(noGlobalBrief['text'] as string, /Use pinned format baseline D1/)
+
+    // 7. Unpinned-allowed entry (LETHEMNESIS_ALLOW_UNPINNED_PROJECTS=1): filter/scope_summary/get/brief succeed, handoff MUST return unbound
+    const unpinnedClient = await connectClient({
+      LETHEMNESIS_DATA_DIR: dataDir,
+      LETHEMNESIS_ACTOR_ID: 'actor-unpinned',
+      LETHEMNESIS_HOST: 'codex',
+      LETHEMNESIS_INSTANCE: 'e2e-unpinned',
+      [ALLOW_UNPINNED_PROJECTS_ENV_VAR]: '1',
+    })
+    clients.push(unpinnedClient)
+
+    const unpFilter = await callOk(unpinnedClient, 'search', { target, query: { mode: 'filter', limit: 2 } })
+    assert.ok(Array.isArray(unpFilter['items']) && (unpFilter['items'] as unknown[]).length === 2)
+    const unpDir = await callOk(unpinnedClient, 'search', { target, query: { mode: 'scope_summary', limit: 2 } })
+    assert.ok(Array.isArray(unpDir['items']) && (unpDir['items'] as unknown[]).length === 2)
+    const unpHandoff = await callOk(unpinnedClient, 'search', { target, query: { mode: 'handoff' } })
+    assert.deepEqual(unpHandoff, { error: 'unbound' })
   } finally {
     await Promise.all(clients.map((c) => c.close()))
     await stopDaemon(dataDir).catch(() => {})
