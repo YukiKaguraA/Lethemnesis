@@ -4,7 +4,8 @@
  * DSH gives every agent in a profile the same Host-global MCP server and process.
  * The Host nevertheless knows the real session lineage before a tool runs. This
  * guard lets reads through and permits writes only when that trusted session
- * header says this is a plain main session (delegationDepth 0, no origin/parent).
+ * header says this is a plain main session (valid Session header, no origin/parent,
+ * effective delegation depth 0; runtime subagentDepth can only deepen it).
  *
  * When `server` is configured, this plugin also registers the MCP entry through
  * `ctx.mcpManager.register(...)`. The registration is owned by this plugin's
@@ -34,13 +35,30 @@ const PIN_ENV = ['LETHEMNESIS_WORKSPACE_DIR', 'LETHEMNESIS_PROJECT_ID']
  * Return a trusted classification from a DSH Session header.
  * Unknown/missing fields are never treated as main.
  *
+ * The optional delegationDepth is present on Desktop root sessions but omitted
+ * by headless root sessions. A valid Session header plus no origin/parent is
+ * top-level per DSH's delegationDepthOf semantics; missing header/id/version
+ * never becomes main. `allowMissingDepth` is used only after
+ * classifyAgentSession has validated the Session identity.
+ *
  * @param {unknown} header
+ * @param {unknown} [runtimeDepth]
+ * @param {boolean} [allowMissingDepth]
  * @returns {'main' | 'subagent' | 'side' | 'rewind' | 'unknown'}
  */
-export function classifySessionHeader(header) {
+export function classifySessionHeader(header, runtimeDepth, allowMissingDepth = false) {
   if (header === null || typeof header !== 'object') return 'unknown'
-  const depth = header.delegationDepth
-  if (typeof depth !== 'number' || !Number.isInteger(depth) || depth < 0) return 'unknown'
+  const headerDepth = header.delegationDepth
+  if (headerDepth === undefined && !allowMissingDepth) return 'unknown'
+  if (headerDepth !== undefined && (
+    typeof headerDepth !== 'number' || !Number.isSafeInteger(headerDepth)
+    || headerDepth < 0 || Object.is(headerDepth, -0)
+  )) return 'unknown'
+  if (runtimeDepth !== undefined && (
+    typeof runtimeDepth !== 'number' || !Number.isSafeInteger(runtimeDepth)
+    || runtimeDepth < 0 || Object.is(runtimeDepth, -0)
+  )) return 'unknown'
+  const depth = Math.max(headerDepth ?? 0, runtimeDepth ?? 0)
   if (header.origin === 'subagent') return 'subagent'
   if (header.origin === 'side') return 'side'
   if (header.origin === 'rewind') return 'rewind'
@@ -58,7 +76,12 @@ export function classifyAgentSession(agent) {
   if (agent === null || typeof agent !== 'object') return 'unknown'
   const session = agent.session
   if (session === null || typeof session !== 'object') return 'unknown'
-  return classifySessionHeader(session.header)
+  const header = session.header
+  if (header === null || typeof header !== 'object') return 'unknown'
+  if (typeof header.id !== 'string' || header.id.length === 0) return 'unknown'
+  if (typeof header.version !== 'number' || !Number.isInteger(header.version)) return 'unknown'
+  if (agent.id !== undefined && agent.id !== header.id) return 'unknown'
+  return classifySessionHeader(header, agent.options?.subagentDepth, true)
 }
 
 /**

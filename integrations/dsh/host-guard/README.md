@@ -12,17 +12,24 @@ The guard is a Host plugin (`ctx.tools.guard`) that runs after policy/approval a
 **before** tool dispatch. It derives the session from DSH's live
 `exec.agent.session.header`:
 
-- trusted main: `delegationDepth === 0`, no `origin`, no `parentSession`, not seeded;
-- everything else (subagent, side, rewind, missing header/depth, unknown caller) is not
-  trusted main: `brief` / `search` / `get` remain allowed, any write tool such as
-  `propose` is denied with `MAIN_SESSION_REQUIRED`.
+- trusted main: a valid Session header (`id` matching `agent.id`, numeric `version`),
+  no `origin`, no `parentSession`, not `isSeeded`, and effective delegation depth 0.
+  Desktop root sessions write `delegationDepth:0`; headless roots omit that optional
+  field and DSH's own `delegationDepthOf` treats a valid root header as top-level.
+  Runtime `agent.options.subagentDepth` can only deepen, never lower, the depth.
+- everything else (subagent, side, rewind, missing header/id/version, runtime
+  `subagentDepth` > 0, unknown caller) is not trusted main: `brief` / `search` /
+  `get` remain allowed, any write tool such as `propose` is denied with
+  `MAIN_SESSION_REQUIRED`. An absent header is never turned into depth 0.
 
 When `server` is configured the plugin also registers the MCP entry with
 `ctx.mcpManager.register(...)`. The registration belongs to this plugin's lifetime:
 removing or disabling the guard removes the main-verified entry too, so a guard-less
 main entry is not left running. The plugin's frozen env adds
 `LETHEMNESIS_SESSION_ROLE=main` and `LETHEMNESIS_MAIN_SESSION_VERIFIED=1`, which the
-MCP adapter only reads from startup env.
+MCP adapter only reads from startup env. The merged MCP entry also keeps its
+`AGENT_BRIDGE_PARENT_CONTEXT=worker` write-denial precedence and strict boolean
+parsing; this guard does not bypass those core gates.
 
 ## Install
 

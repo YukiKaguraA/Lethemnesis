@@ -6,7 +6,11 @@ export const MAIN_SESSION_REQUIRED_NAME: string
 export const name: string
 export const inject: string[]
 
-export function classifySessionHeader(header: unknown): SessionKind
+export function classifySessionHeader(
+  header: unknown,
+  runtimeDepth?: unknown,
+  allowMissingDepth?: boolean,
+): SessionKind
 export function classifyAgentSession(agent: unknown): SessionKind
 export function resolveToolPrefixes(config: unknown): string[]
 export function matchGuardedTool(

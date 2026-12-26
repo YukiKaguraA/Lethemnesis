@@ -1,8 +1,9 @@
 # DSH Desktop binding & access
 
-> **v0.1.5 addendum (2026-12-26):** the `working_plan` main-session guard, managed
-> entry and H01/H02 live notes are in
-> [Trusted main-session guard (v0.1.5)](#trusted-main-session-guard-v015) below.
+> **v0.1.5 final-entry addendum (2026-12-26):** the final PR #5 entry, H01/H02
+> revalidation and host spill receipts are in
+> [Final DSH guard entry — PR #5 integration](#final-dsh-entry) below. The earlier
+> 65d82cc addendum is retained as history.
 
 **Status:** live-verified on DSH Desktop `0.3.0-rc.5` against commit
 `404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). The latest
@@ -281,7 +282,12 @@ its four `mcp__<serverName>__brief|search|get|propose` tools.
 - Task-end, pre-compaction and Stop hook triggers — not in the v0.1 contract;
   deferred to v0.1.5 and untested.
 
-## Trusted main-session guard (v0.1.5)
+## Historical: trusted main-session guard addendum (pre-PR #5, base 65d82cc)
+
+> Retained as history only. This first-round addendum used the old entry before PR #5
+> merged the real Batch-3 read core and the final `mcp/stdio.ts` env guards. Its
+> H02 numbers and "rerun needed" notes describe that pre-merge base; the final
+> receipts are in [Final DSH guard entry — PR #5 integration](#final-dsh-entry).
 
 2026-12-26, DSH Desktop `0.3.0-rc.5`, `desktop` profile, Node.js `26.4.0`, on top of
 `65d82ccb4bcc3fac6a1d77dae53b9d11af32422b`. All content was synthetic and
@@ -317,7 +323,7 @@ new boundary is at the Host before dispatch:
   startup on invalid values; absent means unverified. Never put a main-verified
   flag on a plain shared `mcp-manager` row.
 
-See [`docs/decisions/0002-dsh-main-session-guard.md`](../docs/decisions/0002-dsh-main-session-guard.md)
+See [`docs/decisions/0003-dsh-main-session-guard.md`](../docs/decisions/0003-dsh-main-session-guard.md)
 and the [bundle README](dsh/host-guard/README.md) for install/config details.
 
 ### H01 live matrix
@@ -393,3 +399,148 @@ scope_summary, batched reads, budgets and cursor) once that branch is wired into
 MCP adapter; the numbers above are the real DSH host receipt for the current base
 and are not a substitute for that final response-contract check. `tool-result-pruner`
 was inactive in this profile; the spill came from the Host's `spill-policy`.
+
+<a id="final-dsh-entry"></a>
+## Final DSH guard entry — PR #5 integration (v0.1.5)
+
+2026-12-26 · DSH Desktop `0.3.0-rc.5` · Node.js `26.4.0` · merged base
+`571a5772e8ea95711c5acac537a6c2034bf7caee` (PR #5). Tested in an isolated
+`DSH_HOME` with a dedicated headless profile, a fresh temporary data directory and
+registered synthetic projects only. The daily Desktop profile, credentials and real
+memory were untouched. The temporary profiles/plugin links/daemons were removed after
+the run; only sanitized, reproducible results are recorded here.
+
+### Final entry and conflict resolution
+
+`origin/dev@571a577` was merged into `work/v0.1.5/dsh/development` with a merge
+commit. The only textual conflict was `mcp/stdio.ts`; it was resolved to the
+integrated dev entry (the file is byte-identical to `origin/dev`). That entry already
+contains the strict `0`/`1` and role env parsing, explicit `false` vs absent
+distinction (`LETHEMNESIS_IS_BACKGROUND=0` stays false), `AGENT_BRIDGE_PARENT_CONTEXT=worker`
+write denial, project binding and the real read core. The DSH host guard, its
+registration lifecycle, tests and documentation were kept. The DSH decision record
+is [`docs/decisions/0003-dsh-main-session-guard.md`](../docs/decisions/0003-dsh-main-session-guard.md)
+(renumbered from the conflicting 0002). The isolated-profile run also needed a
+headless-only header rule: a root Session header may omit the optional
+`delegationDepth` field (DSH's own `delegationDepthOf` treats a valid root header as
+depth 0). The guard still requires a real Session header (`id`, `version`, matching
+Agent id, no `origin`/`parentSession`, not seeded), rejects missing headers and any
+runtime `subagentDepth` > 0, and never turns an absent header into main.
+
+### H01 final-entry live matrix
+
+DSH really delivered the tools and executed the model calls. In the H01 isolated
+headless run a first `pwsh` wait was needed before the asynchronous MCP fleet
+appeared; after that the request header carried 46 tools including 20
+`mcp__lethemnesis*` tools for the main/alias/unverified/worker/bridge entries. The
+main root header was `isSeeded:false`, `delegationDepth:0` (headless runtime omitted
+the optional field in the live header; the persisted session records 0). All data was
+synthetic; project `demo-a` was pinned to its registered workspace, `demo-b` at a
+different registered workspace.
+
+| Caller / entry | Attempt | Actual result |
+|---|---|---|
+| Main session via managed `mcp__lethemnesis__propose` | `working_plan` in pinned `demo-a` | `{"status":"recorded","id":"R1","rev":1,"reasons":[]}`; read back `kind:"working_plan"`, `plan_state:"current"` |
+| Main session via alias `serverName=lethemnesis_alias_final` | `working_plan` in `demo-a` | `recorded R2` (the guard prefix follows the configured serverName) |
+| Main entry pinned to `demo-a`; target `demo-b` | `working_plan` | `{"error":"unbound","message":"Target project \"demo-b\" does not match bound project"}` |
+| Unverified contrast entry (no session flags) | `working_plan` | `{"error":"unavailable","message":"working_plan writes require a verified main session"}` |
+| `LETHEMNESIS_SESSION_ROLE=worker` contrast entry | observation write | `{"error":"unavailable","message":"Background, worker, and subagent sessions are not permitted to propose writes"}` |
+| `LETHEMNESIS_IS_BACKGROUND=1` contrast entry | observation write | same `unavailable` |
+| `AGENT_BRIDGE_PARENT_CONTEXT=worker` contrast entry (misconfigured to also claim `SESSION_ROLE=main`, `MAIN_SESSION_VERIFIED=1`) | observation write | the Bridge worker marker wins: same `unavailable`, no write |
+| Real `subagent` child (same headless composition) via both main and alias entries | `get(R1)`, `get(R2)` | both reads returned the records |
+| same child | `working_plan` propose through main and alias entries | both `Error: MAIN_SESSION_REQUIRED: only a verified main session may write through this memory entry; subagents may read only.` |
+| Real `subagent_fork` child via both entries | `get(R1)`, `get(R2)`; `working_plan` propose through both | both reads succeeded; both writes returned the same `MAIN_SESSION_REQUIRED` |
+| Worker contrast entry, bound to `demo-a` | `search(demo-a)` / `get(R3)` / `search(global)` / `search(personal)` / `search(demo-b)` | `demo-a` record R3 read succeeded; the other three returned `{"error":"unbound"}` |
+
+The child sessions' durable headers prove the lineage: `origin:"subagent"`,
+`delegationDepth:1`, `parentSession` = the parent session; the parent header has no
+origin/parent. The headless profile declares no preset roster, so both parent and
+child inherit the identical host-plane composition (the `agentPreset` field is
+absent on both); the guard decision is independent of preset identity. No child
+record, proposal, operation receipt or partition version came from the denied calls:
+after the matrix the only `demo-a` records were `R1` (main working_plan), `R2` (alias
+working_plan) and `R3` (the synthetic observation used for the worker read probe);
+`proposals` was empty; `operations` contained exactly the three successful writes;
+`demo-b` never got a partition file. The denied `R1` replay/operation IDs did not
+create receipts.
+
+The remaining H01 boundaries are explicit: there is no real DSH worker session in
+this headless profile, so worker/bridge/background rejection is a controlled-entry
+contrast plus the core's role gate, not a separate DSH origin; there is no
+Agent-less or PTC-root live caller in this profile, so the guard unit tests cover
+unknown/missing-header and `exec.parent` independence. Those are not counted as live
+host passes.
+
+### H02 final-entry: actual DSH-visible declarations and responses
+
+The isolated H02 profile was restricted to prove no file-read capability. DSH's
+headless runner does not select an agent preset from the roster, so the equivalent
+restricted profile used a per-agent `ctx.tools.restrict({deny:[...]})` mask from a
+test-only host plugin (all filesystem, shell, jobs, skill, web, subagent/workflow and
+generic MCP-resource tools denied). The request header after the startup primer
+contained exactly five tools: the four target tools plus `todo_write` (kept only as
+the harmless startup-primer step); there was no `read`, `read_image`, `pwsh`, `bash`,
+`glob`, `grep`, `write`, `skill`, `web_fetch` or agent tool. Because the MCP fleet
+connects asynchronously, two `todo_write` steps were needed before the four target
+tools appeared in headless; this is a headless startup observation, not a product
+success path.
+
+DSH-delivered declarations (request header, real headless session):
+
+| Tool | Description chars | Schema shape |
+|---|---:|---|
+| `mcp__lethemnesis__brief` | 23 | object root; `target` |
+| `mcp__lethemnesis__get` | 67 | object root; `target` + `id`/`rev` or `refs` |
+| `mcp__lethemnesis__propose` | 113 | object root; `target` + `change` + `operation_id` |
+| `mcp__lethemnesis__search` | 113 | object root; `target` + `query` (string or mode object) |
+
+Measured model-visible text is from the durable DSH `tool/result` messages, not a
+hand-made mock. For non-spilled results the raw MCP compact text and DSH visible text
+were byte-identical (direct stdio measurement on the same binding/state agreed for
+the shared-budget cases):
+
+| Call | DSH-visible bytes | Unicode code points | spill / middle cut |
+|---|---:|---:|---|
+| `brief(project demo-h02)` | 405 | 405 | no / no |
+| `search {mode:"handoff"}` | 3,562 | 3,446 | no / no; `coverage:handoff_slots`, `stop_reason:exhausted`, slots current_plans `R3`, tests `R2,R1`, blockers `R6`, decisions `R7`, recheck_plans empty; includes `conditions_incomplete:false` and `true` items |
+| `search {mode:"scope_summary",limit:12}` | 2,081 | 2,081 | no / no; `coverage:topic_directory`, `page_limit`, 12 items |
+| `search {mode:"filter",limit:2}` page 1 / page 2 | 2,267 each | 2,223 each | no / no; page1 `R17,R16`, page2 used the returned cursor and fetched `R15,R14` |
+| stale retry with the same page-1 cursor after a real `propose` (R18) | 96 | 96 | `{"error":"stale_cursor","restart_from_first_page":true,"message":"Restart from the first page."}` |
+| batch `get` R8..R15, then each returned `remaining_refs` in turn (8 batch calls total) | 4,728 → 4,664 → 4,600 → 4,534 → 4,468 → 4,402 → 4,336 → 4,271 | 4,712 → 4,648 → 4,584 → 4,518 → 4,452 → 4,386 → 4,320 → 4,255 | no / no; `truncated:true`, `stop_reason:byte_limit`; each round returned one item (R8…R15) and a strictly smaller `remaining_refs`, final call empty |
+| batch `get` [R16,R17] | 269 | 269 | `truncated:true`, `stop_reason:byte_limit`; `remaining_refs` and `single_only_refs` both `[R16,R17]`, items deferred |
+| follow-up single `get` R16 / R17 | 7,394 each | 7,378 each | no / no; full `item.text` (2654 chars per seed; `summary_truncated` absent) |
+| legal large `search filter limit:12` (after R18) | 7,715 | 7,457 | no / no; `stop_reason:byte_limit`, 11 items, `complete:false` |
+
+All final-interface responses stay under the DSH spill boundary: the largest legal
+response observed was 7,715 bytes / 7,457 code points (and a single `get` was 7,394
+bytes); none spilled. That is a measured boundary, not a claim that every possible
+size is below the threshold. DSH's spill hook is `spill-policy` with
+`maxInlineTokens: 12500`; `tool-result-pruner` is inactive in this profile.
+
+**Separate host-component stress (not a normal legal-size receipt).** A core-accepted
+single synthetic record (`R19`, topic `h02.spill.host.probe`) had a 90,029-character
+`conditions.pad` with a unique `MIDDLEMARKER-H02-OMITTED-7f3a` at the middle. Raw
+direct MCP `get` text was **91,121 bytes / 91,105 code points** and contained the
+marker at index 45,259. The DSH model-visible `tool/result` text was **49,947 bytes /
+49,931 code points**: 24,854 characters of head, then `[...]`, then 24,854 characters
+of tail, then a 216-character `(Omitted 41401 bytes. Full formatted result stored at:
+...get.txt. Use read with offset/limit, or grep this path to search within it.)`
+notice. The middle marker did not appear in the visible text.
+
+**No-file-read recovery result (same restricted session).** With only the four MCP
+tools + `todo_write` available, the model tried (a) `filter` exact for the unique
+marker and for `h02spillprobe` → both `{"error":"item_too_large","message":"Narrow the
+query or inspect the local archive."}`; (b) `scope_summary limit:12` → directory-only
+`byte_limit` page, no R19 content; (c) batch `get` [R19] → R19 `deferred`,
+`single_only_refs:[R19]`; (d) single `get R19` again → same spill. It could not recover
+the omitted middle via allowed MCP pagination, split-batch or single-get; the missing
+range is the middle of `conditions.pad` between the visible `A` head and `B` tail
+(41,401 bytes). It reported that exact uncertainty and did not use or guess from the
+notice path. No read/shell tool was available in the header, so this is a real
+no-file-read recovery failure for an oversized single record, not a simulated one.
+
+**Unpinned compatibility check.** A direct stdio entry with
+`LETHEMNESIS_ALLOW_UNPINNED_PROJECTS=1` and no workspace returned normal
+`filter`/`scope_summary`/`brief` data for the registered project but
+`search {mode:"handoff"}` returned `{"error":"unbound"}`; this is the preserved dev
+policy.

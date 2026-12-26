@@ -27,10 +27,18 @@ import {
 
 const PREFIX = 'mcp__lethemnesis__'
 const prefixes = [PREFIX]
-const mainAgent = { session: { header: { version: 4, delegationDepth: 0, isSeeded: false, agentPreset: 'cordis' } } }
-const subagent = { session: { header: { version: 4, origin: 'subagent', parentSession: 's-main', delegationDepth: 1, isSeeded: false } } }
+const mainAgent = {
+  id: 'session-main',
+  options: {},
+  session: { header: { version: 4, id: 'session-main', delegationDepth: 0, isSeeded: false, agentPreset: 'cordis' } },
+}
+const subagent = {
+  id: 'session-child',
+  options: { subagentDepth: 1 },
+  session: { header: { version: 4, id: 'session-child', origin: 'subagent', parentSession: 'session-main', delegationDepth: 1, isSeeded: false } },
+}
 
-test('DSH host guard classifies only a plain depth-zero session as trusted main', () => {
+test('DSH host guard classifies only a valid plain main session as trusted', () => {
   assert.equal(classifySessionHeader(undefined), 'unknown')
   assert.equal(classifySessionHeader({}), 'unknown')
   assert.equal(classifySessionHeader({ delegationDepth: 0 }), 'main')
@@ -47,6 +55,32 @@ test('DSH host guard classifies only a plain depth-zero session as trusted main'
   assert.equal(classifyAgentSession({}), 'unknown')
   assert.equal(classifyAgentSession(mainAgent), 'main')
   assert.equal(classifyAgentSession(subagent), 'subagent')
+
+  // Headless root headers omit the optional delegationDepth; DSH's own
+  // delegationDepthOf semantics treat a valid root header as depth 0.
+  const headlessMain = {
+    id: 'session-headless',
+    options: {},
+    session: { header: { version: 4, id: 'session-headless', cwd: 'C:\\work', isSeeded: false } },
+  }
+  assert.equal(classifyAgentSession(headlessMain), 'main')
+  assert.equal(classifyAgentSession({
+    id: 'other',
+    session: { header: { version: 4, id: 'session-headless', delegationDepth: 0 } },
+  }), 'unknown')
+  assert.equal(classifyAgentSession({
+    id: 'session-headless',
+    options: { subagentDepth: 1 },
+    session: { header: { version: 4, id: 'session-headless', isSeeded: false } },
+  }), 'unknown')
+  assert.equal(classifyAgentSession({
+    id: 'x',
+    session: { header: { version: 4, id: 'x', delegationDepth: 0 } },
+  }), 'main')
+  assert.equal(classifyAgentSession({
+    id: 'x',
+    session: { header: { version: 4, id: 'x', origin: 'subagent', delegationDepth: 0 } },
+  }), 'subagent')
 })
 
 test('DSH host guard allows reads for all sessions and only allows writes from trusted main', () => {
