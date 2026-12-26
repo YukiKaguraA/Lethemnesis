@@ -940,11 +940,6 @@ export async function createCoreHttpServer(
       } catch {
         return { error: 'unbound' }
       }
-      const registry = await store.loadRegistry()
-      if (!isRegisteredProject(registry, targetProjectId)) {
-        return { error: 'unbound' }
-      }
-      keys.push({ space: 'project', project_id: targetProjectId })
     }
 
     if (target.space === 'personal') {
@@ -967,19 +962,34 @@ export async function createCoreHttpServer(
           } catch {
             targetProjectId = undefined
           }
-          if (targetProjectId !== undefined) {
-            const registry = await store.loadRegistry()
-            if (isRegisteredProject(registry, targetProjectId)) {
-              keys.push({ space: 'project', project_id: targetProjectId })
-            } else {
-              targetProjectId = undefined
-            }
-          }
         }
       }
     }
 
-    const snap = await store.openReadSnapshot(keys, { readAt: nowFn() })
+    // Check project registration and open the read snapshot inside the same
+    // reentrant store lock so an owner alias edit cannot detach the project
+    // between authorization and the first partition read.
+    const opened = await store.runExclusive(async () => {
+      if (targetProjectId !== undefined) {
+        const registry = await store.loadRegistry()
+        if (isRegisteredProject(registry, targetProjectId)) {
+          keys.push({ space: 'project', project_id: targetProjectId })
+        } else if (target.space === 'project') {
+          return undefined
+        } else {
+          targetProjectId = undefined
+        }
+      }
+      const snap = await store.openReadSnapshot(keys, { readAt: nowFn() })
+      return {
+        snap,
+        registryRevision: computeRegistryRevisionToken(snap.registry),
+      }
+    })
+    if (opened === undefined) {
+      return { error: 'unbound' }
+    }
+    const { snap, registryRevision } = opened
     try {
       const globalState = needGlobal
         ? snap.getPartition({ space: 'global' })!.state
@@ -1012,7 +1022,7 @@ export async function createCoreHttpServer(
         ...(personalState !== undefined ? { personalState } : {}),
         ...(projectRegistered !== undefined ? { projectRegistered } : {}),
         readAt: snap.readAt,
-        registryRevision: computeRegistryRevisionToken(snap.registry),
+        registryRevision,
         ...(readCursors !== undefined ? { cursors: readCursors } : {}),
       }
 
@@ -1577,14 +1587,6 @@ export async function createCoreHttpServer(
             })
             return
           }
-          const registry = await store.loadRegistry()
-          if (!isRegisteredProject(registry, partitionKey.project_id)) {
-            sendJson(res, 200, {
-              error: 'unbound',
-              message: 'Target project is not registered',
-            })
-            return
-          }
         } else {
           try {
             partitionKey = {
@@ -1616,55 +1618,74 @@ export async function createCoreHttpServer(
             })()
           : undefined
 
-        const proposeResult = await store.transactPartition(
-          partitionKey,
-          (view, aux) => {
-            const projectRegistered =
-              partitionKey.space === 'project'
-                ? aux.isProjectRegistered(partitionKey.project_id)
-                : undefined
+        const commitProposal = () =>
+          store.transactPartition(
+            partitionKey,
+            (view, aux) => {
+              const projectRegistered =
+                partitionKey.space === 'project'
+                  ? aux.isProjectRegistered(partitionKey.project_id) &&
+                    isRegisteredProject(aux.registry, partitionKey.project_id)
+                  : undefined
 
-            const targetCheck = validateTarget(rawTarget, binding, { projectRegistered })
-            if (!targetCheck.ok) {
-              return { commit: false, value: targetCheck.result }
-            }
+              const targetCheck = validateTarget(rawTarget, binding, { projectRegistered })
+              if (!targetCheck.ok) {
+                return { commit: false, value: targetCheck.result }
+              }
 
-            let lookupPersonalRecord: PersonalRecordLookup | undefined
-            if (needsPersonalPreload && preloadPersonalActorId !== undefined) {
-              const personalView = aux.getPersonalView(preloadPersonalActorId)
-              if (personalView) {
-                lookupPersonalRecord = (ref, actorId) => {
-                  if (actorId !== binding.actor_id) return undefined
-                  const found = personalView.getRecord(ref.id, ref.rev)
-                  return found ? { record: found } : undefined
+              let lookupPersonalRecord: PersonalRecordLookup | undefined
+              if (needsPersonalPreload && preloadPersonalActorId !== undefined) {
+                const personalView = aux.getPersonalView(preloadPersonalActorId)
+                if (personalView) {
+                  lookupPersonalRecord = (ref, actorId) => {
+                    if (actorId !== binding.actor_id) return undefined
+                    const found = personalView.getRecord(ref.id, ref.rev)
+                    return found ? { record: found } : undefined
+                  }
                 }
               }
-            }
 
-            const transition = reducePropose(
-              view.state,
-              binding,
-              targetCheck.target,
-              body['change'] as ChangeInput,
-              typeof body['operation_id'] === 'string' ? body['operation_id'] : '',
-              {
-                now: nowFn(),
-                reviewBaseUrl: getBaseUrl(),
-                ...(lookupPersonalRecord !== undefined ? { lookupPersonalRecord } : {}),
-                ...(projectRegistered !== undefined ? { projectRegistered } : {}),
-              },
-            )
+              const transition = reducePropose(
+                view.state,
+                binding,
+                targetCheck.target,
+                body['change'] as ChangeInput,
+                typeof body['operation_id'] === 'string' ? body['operation_id'] : '',
+                {
+                  now: nowFn(),
+                  reviewBaseUrl: getBaseUrl(),
+                  ...(lookupPersonalRecord !== undefined ? { lookupPersonalRecord } : {}),
+                  ...(projectRegistered !== undefined ? { projectRegistered } : {}),
+                },
+              )
 
-            return transition.mutated
-              ? {
-                  commit: true,
-                  mutation: { replaceState: transition.state },
-                  value: transition.result,
+              return transition.mutated
+                ? {
+                    commit: true,
+                    mutation: { replaceState: transition.state },
+                    value: transition.result,
+                  }
+                : { commit: false, value: transition.result }
+            },
+            preloadPersonalActorId !== undefined ? { preloadPersonalActorId } : undefined,
+          )
+
+        // The daemon's JsonStore lock is reentrant. Project alias edits,
+        // registration validation, and the partition transaction must run in
+        // the same critical section so a detached project never reads or mutates.
+        const proposeResult =
+          partitionKey.space === 'project'
+            ? await store.runExclusive(async () => {
+                const registry = await store.loadRegistry()
+                if (!isRegisteredProject(registry, partitionKey.project_id)) {
+                  return {
+                    error: 'unbound',
+                    message: 'Target project is not registered',
+                  } as const
                 }
-              : { commit: false, value: transition.result }
-          },
-          preloadPersonalActorId !== undefined ? { preloadPersonalActorId } : undefined,
-        )
+                return await commitProposal()
+              })
+            : await commitProposal()
 
         sendJson(res, 200, proposeResult)
         return
@@ -2678,21 +2699,23 @@ export async function createCoreHttpServer(
             const existing = Object.hasOwn(registry.projects, trimmedProjectId)
               ? registry.projects[trimmedProjectId]
               : undefined
-            return existing !== undefined
-              ? await store.updateProjectAliases(trimmedProjectId, {
-                  paths: pathsRaw as string[],
-                  ...(displayName !== undefined ? { display_name: displayName } : {}),
-                  now: nowFn(),
-                })
-              : await store.registerProject({
-                  project_id: trimmedProjectId,
-                  ...(displayName !== undefined ? { display_name: displayName } : {}),
-                  paths: pathsRaw as string[],
-                  now: nowFn(),
-                })
+            const updated =
+              existing !== undefined
+                ? await store.updateProjectAliases(trimmedProjectId, {
+                    paths: pathsRaw as string[],
+                    ...(displayName !== undefined ? { display_name: displayName } : {}),
+                    now: nowFn(),
+                  })
+                : await store.registerProject({
+                    project_id: trimmedProjectId,
+                    ...(displayName !== undefined ? { display_name: displayName } : {}),
+                    paths: pathsRaw as string[],
+                    now: nowFn(),
+                  })
+            registryGeneration += 1
+            readCursors?.clear()
+            return updated
           })
-          registryGeneration += 1
-          readCursors?.clear()
           sendJson(res, 200, { ok: true, entry })
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
