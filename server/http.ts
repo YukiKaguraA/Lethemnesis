@@ -52,6 +52,8 @@ import type {
 import {
   isFormalCategoryWrite,
   isPlainObject,
+  isVerifiedMainSession,
+  isWriteBlockedSession,
   validateBinding,
   validateTarget,
 } from '../core/policy.ts'
@@ -70,6 +72,7 @@ import {
   StoreError,
   assertSafeDataDir,
   assertValidPartitionId,
+  createEmptyPartitionState,
   createStore,
   getRepoRoot,
 } from '../core/store.ts'
@@ -225,6 +228,12 @@ function getErrorCode(err: unknown): string | undefined {
     return typeof code === 'string' ? code : undefined
   }
   return undefined
+}
+
+function isRegisteredProject(registry: ProjectRegistry, projectId: string): boolean {
+  if (!Object.hasOwn(registry.projects, projectId)) return false
+  const entry = registry.projects[projectId]
+  return entry !== undefined && entry.paths.length > 0
 }
 
 function serializePartitionKey(key: PartitionKey): string {
@@ -893,73 +902,99 @@ export async function createCoreHttpServer(
   const withReadSnapshotContext = async <T>(
     binding: BindingContext,
     rawTarget: unknown,
+    mode: 'brief' | 'search' | 'handoff' | 'get',
     fn: (ctx: SnapshotReadContext) => T,
-  ): Promise<T> => {
-    const keys: PartitionKey[] = [{ space: 'global' }]
+  ): Promise<T | { readonly error: 'unbound' }> => {
+    // Tool argument shapes have already passed Layer-2 validation. Enforce all
+    // determinable binding/role/scope/registration guards BEFORE opening any
+    // record partition snapshot, while retaining core-layer checks as defense in depth.
+    const checked = validateTarget(rawTarget, binding)
+    if (!checked.ok) {
+      return { error: 'unbound' }
+    }
+    const { target } = checked
+    const restricted = isWriteBlockedSession(binding)
+    if (
+      (restricted || mode === 'handoff') &&
+      (target.space !== 'project' || binding.bound_project_id !== target.project_id)
+    ) {
+      return { error: 'unbound' }
+    }
+
+    const needGlobal =
+      target.space === 'global' ||
+      (target.space === 'personal' &&
+        (mode !== 'brief' || (!restricted && binding.allow_global_fallback !== false))) ||
+      (target.space === 'project' &&
+        mode === 'brief' &&
+        !restricted &&
+        binding.allow_global_fallback !== false)
+
+    const keys: PartitionKey[] = needGlobal ? [{ space: 'global' }] : []
     let targetProjectId: string | undefined
     let targetPersonalActorId: string | undefined
 
-    if (isPlainObject(rawTarget) && rawTarget['space'] === 'project') {
-      const rawPid = rawTarget['project_id']
-      if (typeof rawPid === 'string' && rawPid.trim().length > 0) {
-        try {
-          targetProjectId = assertValidPartitionId(rawPid.trim(), 'project_id')
-          keys.push({ space: 'project', project_id: targetProjectId })
-        } catch {
-          targetProjectId = undefined
-        }
+    if (target.space === 'project') {
+      try {
+        targetProjectId = assertValidPartitionId(target.project_id, 'project_id')
+      } catch {
+        return { error: 'unbound' }
       }
+      const registry = await store.loadRegistry()
+      if (!isRegisteredProject(registry, targetProjectId)) {
+        return { error: 'unbound' }
+      }
+      keys.push({ space: 'project', project_id: targetProjectId })
     }
 
-    if (isPlainObject(rawTarget) && rawTarget['space'] === 'personal') {
+    if (target.space === 'personal') {
       try {
         targetPersonalActorId = assertValidPartitionId(binding.actor_id, 'actor_id')
         keys.push({ space: 'personal', actor_id: targetPersonalActorId })
       } catch {
         targetPersonalActorId = undefined
       }
-      // Preload authorized linked project partition (if any) so personal
+      // Preload authorized linked project partition for search/get so personal
       // linked_event_id verification and cursor revision checks stay snapshot-consistent.
-      const rawLinkedPid =
-        typeof rawTarget['project_id'] === 'string' && rawTarget['project_id'].trim().length > 0
-          ? rawTarget['project_id'].trim()
-          : typeof binding.bound_project_id === 'string' && binding.bound_project_id.trim().length > 0
-            ? binding.bound_project_id.trim()
-            : undefined
-      if (
-        rawLinkedPid !== undefined &&
-        (binding.bound_project_id === undefined || binding.bound_project_id === rawLinkedPid)
-      ) {
-        try {
-          targetProjectId = assertValidPartitionId(rawLinkedPid, 'project_id')
-          keys.push({ space: 'project', project_id: targetProjectId })
-        } catch {
-          targetProjectId = undefined
+      if (mode !== 'brief') {
+        const rawLinkedPid = target.project_id ?? binding.bound_project_id
+        if (
+          typeof rawLinkedPid === 'string' &&
+          (binding.bound_project_id === undefined || binding.bound_project_id === rawLinkedPid)
+        ) {
+          try {
+            targetProjectId = assertValidPartitionId(rawLinkedPid, 'project_id')
+          } catch {
+            targetProjectId = undefined
+          }
+          if (targetProjectId !== undefined) {
+            const registry = await store.loadRegistry()
+            if (isRegisteredProject(registry, targetProjectId)) {
+              keys.push({ space: 'project', project_id: targetProjectId })
+            } else {
+              targetProjectId = undefined
+            }
+          }
         }
       }
     }
 
     const snap = await store.openReadSnapshot(keys, { readAt: nowFn() })
     try {
-      const globalState = snap.getPartition({ space: 'global' })!.state
+      const globalState = needGlobal
+        ? snap.getPartition({ space: 'global' })!.state
+        : createEmptyPartitionState({ space: 'global' })
       let projectRegistered: boolean | undefined
       let projectState: PartitionState | undefined
 
       if (targetProjectId !== undefined) {
-        if (Object.hasOwn(snap.registry.projects, targetProjectId)) {
-          const regEntry = snap.registry.projects[targetProjectId]
-          projectRegistered = regEntry !== undefined && regEntry.paths.length > 0
-          if (projectRegistered) {
-            projectState = snap.getPartition({
-              space: 'project',
-              project_id: targetProjectId,
-            })?.state
-          }
-        } else {
-          projectRegistered = false
+        projectRegistered = isRegisteredProject(snap.registry, targetProjectId)
+        if (projectRegistered) {
+          projectState = snap.getPartition({
+            space: 'project',
+            project_id: targetProjectId,
+          })?.state
         }
-      } else if (isPlainObject(rawTarget) && rawTarget['space'] === 'project') {
-        projectRegistered = false
       }
 
       let personalState: PartitionState | undefined
@@ -1406,7 +1441,7 @@ export async function createCoreHttpServer(
           return
         }
         const binding = sanitizeServerBinding(bindingCheck.binding)
-        const result = await withReadSnapshotContext(binding, body['target'], (ctx) =>
+        const result = await withReadSnapshotContext(binding, body['target'], 'brief', (ctx) =>
           providers.brief.brief(ctx, body['target'] as Target),
         )
         sendJson(res, 200, result)
@@ -1425,7 +1460,11 @@ export async function createCoreHttpServer(
           return
         }
         const binding = sanitizeServerBinding(bindingCheck.binding)
-        const result = await withReadSnapshotContext(binding, body['target'], (ctx) =>
+        const mode =
+          isPlainObject(body['query']) && body['query']['mode'] === 'handoff'
+            ? 'handoff'
+            : 'search'
+        const result = await withReadSnapshotContext(binding, body['target'], mode, (ctx) =>
           providers.read.search(ctx, body['target'] as Target, body['query'] as SearchQuery),
         )
         sendJson(res, 200, result)
@@ -1444,7 +1483,7 @@ export async function createCoreHttpServer(
           return
         }
         const binding = sanitizeServerBinding(bindingCheck.binding)
-        const result = await withReadSnapshotContext(binding, body['target'], (ctx) => {
+        const result = await withReadSnapshotContext(binding, body['target'], 'get', (ctx) => {
           const target = body['target'] as Target
           if (body['refs'] !== undefined) {
             const refs = body['refs'] as readonly RecordRef[]
@@ -1486,19 +1525,63 @@ export async function createCoreHttpServer(
         const binding = sanitizeServerBinding(bindingCheck.binding)
         const rawTarget = body['target'] as Target
 
+        // Enforce all determinable scope, role, write-authority, and project
+        // registration checks BEFORE opening any partition transaction or
+        // preloading personal excerpt sources. Transaction-internal re-checks
+        // remain intact as defense in depth against concurrent registry changes.
+        const preTarget = validateTarget(rawTarget, binding)
+        if (!preTarget.ok) {
+          sendJson(res, 200, preTarget.result)
+          return
+        }
+        if (isWriteBlockedSession(binding)) {
+          sendJson(res, 200, {
+            error: 'unavailable',
+            message: 'Background, worker, and subagent sessions are not permitted to propose writes',
+          })
+          return
+        }
+        if (isPlainObject(body['change']) && body['change']['kind'] === 'working_plan') {
+          if (
+            preTarget.target.space !== 'project' ||
+            binding.bound_project_id !== preTarget.target.project_id
+          ) {
+            sendJson(res, 200, {
+              error: 'unbound',
+              message: 'working_plan writes require an explicitly bound project workspace',
+            })
+            return
+          }
+          if (!isVerifiedMainSession(binding)) {
+            sendJson(res, 200, {
+              error: 'unavailable',
+              message: 'working_plan writes require a verified main session',
+            })
+            return
+          }
+        }
+
         let partitionKey: PartitionKey
-        if (rawTarget.space === 'global') {
+        if (preTarget.target.space === 'global') {
           partitionKey = { space: 'global' }
-        } else if (rawTarget.space === 'project') {
+        } else if (preTarget.target.space === 'project') {
           try {
             partitionKey = {
               space: 'project',
-              project_id: assertValidPartitionId(rawTarget.project_id.trim(), 'project_id'),
+              project_id: assertValidPartitionId(preTarget.target.project_id, 'project_id'),
             }
           } catch {
             sendJson(res, 200, {
               error: 'unbound',
               message: 'Target project_id is invalid or unregistered',
+            })
+            return
+          }
+          const registry = await store.loadRegistry()
+          if (!isRegisteredProject(registry, partitionKey.project_id)) {
+            sendJson(res, 200, {
+              error: 'unbound',
+              message: 'Target project is not registered',
             })
             return
           }
