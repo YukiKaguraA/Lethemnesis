@@ -141,3 +141,40 @@ test('T02: pending/rejected proposals stay invisible and withdrawing B never rev
   assert.deepEqual(history.item.available_revs, [1])
   assert.deepEqual(history.item.root_source_ids, ['req-a'])
 })
+
+test('I02: isolate the project directory, batch and preference fallback from delegated callers', () => {
+  const preference = seedConfirmedRecordForTest(globalState, {
+    ...decision, kind: 'preference', text: 'Global preference',
+  }, now)
+  const worker = {
+    ...ctx, globalState: preference,
+    binding: { ...binding, session_role: 'worker', allow_global_fallback: true } as const,
+  }
+  const directory = search(worker, target, { mode: 'scope_summary' })
+  assert.ok('items' in directory)
+  assert.deepEqual(directory.items.map(i => i.id), ['D1'])
+  const view = brief(worker, target)
+  assert.ok('text' in view && view.text.includes('Alpha') && !view.text.includes('Global preference'))
+  const refs = [{ id: 'D1', rev: 1 }]
+  for (const forbidden of [personal, other, { space: 'global' } as const]) {
+    assert.equal('items' in search(worker, forbidden, { mode: 'filter' }), false)
+    assert.equal('items' in get(worker, forbidden, { refs }), false)
+  }
+  const unbound = { ...worker, binding: { ...worker.binding, bound_project_id: null } }
+  assert.equal('items' in search(unbound, target, { mode: 'handoff' }), false)
+  const local = brief({ ...ctx, globalState: preference, binding: { ...binding, allow_global_fallback: false } }, target)
+  assert.ok('text' in local && !local.text.includes('Global preference'))
+})
+
+test('I02: a cursor cannot be moved between projects sharing IDs, revision and clock', () => {
+  const a = seedConfirmedRecordForTest(projectState, { ...decision, id: 'D2', topic: 'next' }, now)
+  const b = seedConfirmedRecordForTest(createEmptyPartitionState(other), decision, now)
+  const filter = { mode: 'filter', limit: 1 } as const
+  const first = search({ ...ctx, projectState: a, readAt: now }, target, filter)
+  assert.ok('next_cursor' in first && first.next_cursor)
+  const changed = search({
+    ...ctx, projectState: b, readAt: now, binding: { ...binding, bound_project_id: other.project_id },
+  }, other, { ...filter, cursor: first.next_cursor })
+  assert.ok('error' in changed && changed.error === 'needs_input')
+  assert.ok(!JSON.stringify(changed).includes('Alpha'))
+})
