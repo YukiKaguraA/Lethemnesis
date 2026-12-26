@@ -6,6 +6,8 @@ Lethemnesis separates **shared engineering facts** (single source of truth with 
 
 Chat frontends, task dispatchers, swarms, and cross-device orchestration are out of scope and belong in separate higher-level projects consuming this core.
 
+Experimental MIT software, provided as-is with no support commitment. See [contributing](CONTRIBUTING.md) for the development workflow. Please keep private data out of public reports.
+
 ## Data Isolation
 
 Real memory data **must live outside this source repository** (configured via `LETHEMNESIS_DATA_DIR`, e.g., an external local directory). Automated tests must always point `LETHEMNESIS_DATA_DIR` to a fresh isolated temporary directory and fail closed if the variable is empty, points to a real user data directory, or points inside the repository.
@@ -15,7 +17,9 @@ Real memory data **must live outside this source repository** (configured via `L
 Baseline verified on Node.js `v26.4.0` (native erasable TypeScript execution + `node:test`). Minimum supported Node.js version will be confirmed during compatibility testing.
 
 ```powershell
-npm ci
+$env:LETHEMNESIS_TEST_MODE = '1'
+$env:LETHEMNESIS_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())) -ErrorAction Stop).FullName
+npm ci --ignore-scripts --no-audit --no-fund
 npm run typecheck
 npm test
 ```
