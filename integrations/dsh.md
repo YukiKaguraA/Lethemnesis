@@ -423,9 +423,10 @@ is [`docs/decisions/0003-dsh-main-session-guard.md`](../docs/decisions/0003-dsh-
 (renumbered from the conflicting 0002). The isolated-profile run also needed a
 headless-only header rule: a root Session header may omit the optional
 `delegationDepth` field (DSH's own `delegationDepthOf` treats a valid root header as
-depth 0). The guard still requires a real Session header (`id`, `version`, matching
-Agent id, no `origin`/`parentSession`, not seeded), rejects missing headers and any
-runtime `subagentDepth` > 0, and never turns an absent header into main.
+depth 0). The guard still requires a real Session header (`id`, `version`) **and a
+present `agent.id` equal to `header.id`** (no `origin`/`parentSession`, not seeded),
+rejects missing headers or Agent id and any runtime `subagentDepth` > 0, and never
+turns an absent header into main.
 
 ### H01 final-entry live matrix
 

@@ -83,6 +83,37 @@ test('DSH host guard classifies only a valid plain main session as trusted', () 
   }), 'subagent')
 })
 
+test('DSH managed write requires Agent and Session IDs to match for both root header shapes', () => {
+  for (const serverName of ['lethemnesis', 'lethemnesis_alias']) {
+    let hook: any
+    apply({
+      tools: { guard(fn: any) { hook = fn } },
+      mcpManager: { register() {} },
+    }, {
+      server: {
+        serverName,
+        command: 'node',
+        env: {
+          LETHEMNESIS_DATA_DIR: 'fixture-data',
+          LETHEMNESIS_ACTOR_ID: 'fixture-actor',
+          LETHEMNESIS_INSTANCE: 'fixture-instance',
+          LETHEMNESIS_PROJECT_ID: 'demo',
+        },
+      },
+    })
+    for (const shape of [{}, { delegationDepth: 0 }]) {
+      const header = { version: 4, id: 'fixture-session', isSeeded: false, ...shape }
+      const partial = { session: { header }, options: {} }
+      const complete = { ...partial, id: header.id }
+      const name = `mcp__${serverName}__propose`
+      assert.equal(classifyAgentSession(partial), 'unknown')
+      assert.equal(hook({ name, agent: partial })?.info?.code, MAIN_SESSION_REQUIRED_CODE)
+      assert.equal(hook({ name, agent: complete }), undefined)
+      assert.equal(hook({ name: `mcp__${serverName}__get`, agent: partial }), undefined)
+    }
+  }
+})
+
 test('DSH host guard allows reads for all sessions and only allows writes from trusted main', () => {
   const proposal = { name: `${PREFIX}propose`, agent: subagent }
   const denied = evaluateToolCall(proposal, prefixes)

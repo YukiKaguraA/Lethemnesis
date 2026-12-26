@@ -80,7 +80,7 @@ export function classifyAgentSession(agent) {
   if (header === null || typeof header !== 'object') return 'unknown'
   if (typeof header.id !== 'string' || header.id.length === 0) return 'unknown'
   if (typeof header.version !== 'number' || !Number.isInteger(header.version)) return 'unknown'
-  if (agent.id !== undefined && agent.id !== header.id) return 'unknown'
+  if (agent.id !== header.id) return 'unknown'
   return classifySessionHeader(header, agent.options?.subagentDepth, true)
 }
 

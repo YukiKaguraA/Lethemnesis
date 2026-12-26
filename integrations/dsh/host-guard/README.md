@@ -12,8 +12,9 @@ The guard is a Host plugin (`ctx.tools.guard`) that runs after policy/approval a
 **before** tool dispatch. It derives the session from DSH's live
 `exec.agent.session.header`:
 
-- trusted main: a valid Session header (`id` matching `agent.id`, numeric `version`),
-  no `origin`, no `parentSession`, not `isSeeded`, and effective delegation depth 0.
+- trusted main: a valid Session header (`id`, numeric `version`) **and a present
+  `agent.id` equal to `header.id`**, no `origin`, no `parentSession`, not `isSeeded`,
+  and effective delegation depth 0. A missing or mismatched Agent id is unknown.
   Desktop root sessions write `delegationDepth:0`; headless roots omit that optional
   field and DSH's own `delegationDepthOf` treats a valid root header as top-level.
   Runtime `agent.options.subagentDepth` can only deepen, never lower, the depth.

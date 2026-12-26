@@ -19,8 +19,9 @@ The DSH adapter therefore has two cooperating parts:
    DSH host guard does not replace these core/entry gates.
 2. `integrations/dsh/host-guard` (`ctx.tools.guard`) reads
    `exec.agent.session.header`. Only a valid plain main session may call write tools
-   on its guarded prefixes; all sessions may read. The header must have a matching
-   Session id (`agent.id === header.id`) and a valid version, no `origin` /
+   on its guarded prefixes; all sessions may read. The Agent must have a present
+   `agent.id` equal to a valid `header.id` (`agent.id === header.id`), and the header
+   must have a valid version, no `origin` /
    `parentSession`, not `isSeeded`, and runtime `subagentDepth` must not deepen it.
    Desktop root sessions record `delegationDepth:0`; headless root sessions omit
    that optional field and DSH's `delegationDepthOf` treats a valid root header as
