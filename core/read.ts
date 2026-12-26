@@ -84,10 +84,12 @@ export interface SnapshotContext extends ReadContext {
   readonly cursors?: ReturnType<typeof createReadCursors>
 }
 
-function invalid(field_path: string, message = 'Check this field and retry'): Problem {
+type ReadOperation = 'search' | 'handoff' | 'batch'
+function invalid(field_path: string, message = 'Check this field and retry', op: ReadOperation = 'search'): Problem {
   const target = { space: 'project', project_id: 'demo' }
-  const minimal_example = field_path.startsWith('refs')
-    ? { target, refs: [{ id: 'R1', rev: 1 }] } : { target, query: { mode: 'filter' } }
+  const minimal_example = op === 'batch' || field_path.startsWith('refs')
+    ? { target, refs: [{ id: 'R1', rev: 1 }] }
+    : { target, query: { mode: op === 'handoff' ? 'handoff' : 'filter' } }
   return { error: 'needs_input', field_path, message, minimal_example }
 }
 const oversized: Problem = { error: 'item_too_large', message: 'Narrow the query or inspect the local archive.' }
@@ -104,15 +106,31 @@ const refOf = ({ id, rev }: RecordRef): RecordRef => ({ id, rev })
 
 type Scope = { target: Target; records: readonly RecordEntry[] }
 type ScopeError = ErrorResult<'unbound' | 'needs_input'>
+type BoundScope = Scope & { binding: ReadContext['binding'] }
 
-// Resolve the partition first. IDs and revisions are local to a partition.
+// Preserve the small legacy error shape for recent, text search and brief.
 export function readScope(ctx: ReadContext, raw: Target): Scope | ScopeError {
+  const result = resolveScope(ctx, raw, 'search')
+  if ('error' in result) return { error: result.error === 'unbound' ? 'unbound' : 'needs_input' }
+  return { target: result.target, records: result.records }
+}
+
+// Carry the same normalized identity through authorization and cursor binding.
+function resolveScope(ctx: ReadContext, raw: Target, op: ReadOperation): BoundScope | Problem {
   const caller = validateBinding(ctx.binding)
-  if (!caller.ok) return { error: 'needs_input' }
+  if (!caller.ok) return invalid(caller.result.field_path ?? 'binding', 'Check the host binding', op)
   const { binding } = caller
   const checked = validateTarget(raw, binding, { projectRegistered: ctx.projectRegistered })
-  if (!checked.ok) return { error: 'error' in checked.result ? 'unbound' : 'needs_input' }
+  if (!checked.ok) {
+    if ('error' in checked.result) return { error: 'unbound' }
+    return invalid(checked.result.field_path ?? 'target', 'Check the target fields', op)
+  }
   const target = checked.target
+  if (op === 'handoff') {
+    if (target.space !== 'project') return invalid('target.space', 'Handoff requires a project target', op)
+    // Registration alone permits ordinary reads, but handoff requires a bound workspace.
+    if (binding.bound_project_id !== target.project_id) return { error: 'unbound' }
+  }
   if (isWriteBlockedSession(binding) && (target.space !== 'project' ||
       binding.bound_project_id !== target.project_id)) return { error: 'unbound' }
   if (target.space === 'project') {
@@ -121,7 +139,7 @@ export function readScope(ctx: ReadContext, raw: Target): Scope | ScopeError {
       return { error: 'unbound' }
     }
     return {
-      target,
+      binding, target,
       records: state.records.filter((r) => r.space === 'project' &&
         r.project_id === target.project_id && r.owner_actor_id === undefined),
     }
@@ -129,17 +147,17 @@ export function readScope(ctx: ReadContext, raw: Target): Scope | ScopeError {
   if (target.space === 'personal') {
     const state = ctx.personalState
     if (state?.space !== 'personal' || state.owner_actor_id !== binding.actor_id) {
-      return { target, records: [] }
+      return { binding, target, records: [] }
     }
     return {
-      target,
+      binding, target,
       records: state.records.filter((r) => r.space === 'personal' &&
         r.owner_actor_id === binding.actor_id &&
         (target.project_id === undefined || target.project_id === r.project_id)),
     }
   }
   return {
-    target,
+    binding, target,
     records: ctx.globalState.space === 'global' ? ctx.globalState.records.filter((r) =>
       r.space === 'global' && r.project_id === undefined && r.owner_actor_id === undefined) : [],
   }
@@ -221,11 +239,15 @@ function recent(records: readonly RecordEntry[]): RecordEntry[] {
   return picks
 }
 
-function rank(r: RecordEntry, terms: readonly string[], query: string): number {
+function searchFields(r: RecordEntry) {
   const topic = r.topic.toLowerCase()
   const body = [r.text, r.next_step, ...Object.entries(r.conditions).flat()].join(' ').toLowerCase()
   const metadata = [r.id, r.kind, r.stage, r.basis, ...r.supporting_bases, ...r.root_source_ids]
     .join(' ').toLowerCase()
+  return { topic, body, metadata }
+}
+
+function rank({ topic, body, metadata }: ReturnType<typeof searchFields>, terms: readonly string[], query: string): number {
   let score = topic === query ? 4 * terms.length : 0
   for (const term of terms) {
     if (topic.includes(term)) score += 3
@@ -243,7 +265,7 @@ function legacySearch(scope: Scope, query: SearchQuery): ReturnType<ReadModule['
     const text = query.trim().toLowerCase()
     const terms = text.match(/[\p{L}\p{M}\p{N}]+(?:[._-]+[\p{L}\p{M}\p{N}]+)*/gu)
     if (!terms) return { error: 'needs_input' }
-    matches = records.map((r) => ({ r, score: rank(r, terms, text) }))
+    matches = records.map((r) => ({ r, score: rank(searchFields(r), terms, text) }))
       .filter(({ score }) => score > 0)
       .sort((a, b) => b.score - a.score || newestFirst(a.r, b.r))
       .slice(0, 3).map(({ r }) => r)
@@ -316,8 +338,9 @@ function evidence(ctx: ReadContext, index: Index, r: RecordEntry, state: Partial
     history_revs: index.history(r), history_revs_complete: true,
     ...(r.event_time && { event_time: r.event_time }),
     ...(r.owner_edit && { owner_edit: true }),
-    ...(r.kind === 'observation' && r.stage === 'tested' &&
-      (!c.environment || (!c.build && !c.version)) && { conditions_incomplete: true }),
+    ...(kind === 'observation' && stage === 'tested' && {
+      conditions_incomplete: !textField(c.environment) || (!textField(c.build) && !textField(c.version)),
+    }),
     ...(r.kind === 'working_plan' && {
       based_on: state.based_on_status!.map(refOf),
       change_reason: r.change_reason,
@@ -391,6 +414,12 @@ function batchRead(ctx: ReadContext, index: Index, input: RefBatch): Batch | Pro
     items[i] = candidate
     if (!fits(envelope(items, single), 24_000)) items[i] = placeholder
   }
+  // A row can fit alone but not alongside the other required placeholders.
+  // Never send the caller back to an identical batch with no way to progress.
+  if (!single.length && items.every(row => 'deferred' in row)) {
+    const fallback = envelope(items, refs)
+    return fits(fallback, 24_000) ? fallback : oversized
+  }
   return envelope(items, single)
 }
 
@@ -398,10 +427,14 @@ export function get(ctx: SnapshotContext, target: Target, input: RefBatch): Batc
 export function get(ctx: SnapshotContext, target: Target, input: string, rev?: number):
   { item: Detail } | ErrorResult<'unbound' | 'unavailable'>
 export function get(ctx: SnapshotContext, target: Target, input: string | RefBatch, rev?: number) {
-  const scope = readScope(ctx, target)
-  if ('error' in scope) return { error: scope.error === 'unbound' ? 'unbound' : 'unavailable' } as const
+  const batch = typeof input === 'object' && input !== null
+  const scope = resolveScope(ctx, target, batch ? 'batch' : 'search')
+  if ('error' in scope) {
+    if (batch) return scope
+    return { error: scope.error === 'unbound' ? 'unbound' : 'unavailable' } as const
+  }
   const index = indexScope(scope, ctx.readAt ?? new Date().toISOString())
-  if (typeof input === 'object' && input !== null) return batchRead(ctx, index, input)
+  if (batch) return batchRead(ctx, index, input)
   if (!textField(input) || (rev !== undefined && (!Number.isSafeInteger(rev) || rev < 1))) {
     return { error: 'unavailable' } as const
   }
@@ -450,34 +483,47 @@ interface Candidate {
   plan: Partial<DerivedWorkingPlanState>
   hit?: Hit
   score: number
-  slot?: Slot
+  slots?: Slot[]
 }
 
 // Only a contiguous Han run can expand. Identifiers, numbers, negation and
 // environment qualifiers remain mandatory even on the second pass.
 function relevance(r: RecordEntry, terms: readonly string[], query: string, near: boolean) {
-  const exact = rank(r, terms, query)
+  const fields = searchFields(r)
+  const exact = rank(fields, terms, query)
   if (exact > 0) return { score: exact, hit: { match_kind: 'exact' as const, matched_fragments: [...terms] } }
   if (!near) return
   const fragments = new Set<string>()
-  for (const term of terms) {
-    if (rank(r, [term], term)) {
+  let identifiers: Set<string> | undefined
+  for (const term of terms.flatMap(t => t.match(/\p{Script=Han}+|[^\p{Script=Han}]+/gu) ?? [])) {
+    if (!/^\p{Script=Han}/u.test(term)) {
+      // Split at Han boundaries only. A build number must not match part of
+      // another build number, and punctuation inside identifiers is significant.
+      identifiers ??= new Set(words(Object.values(fields).join(' ').replace(/\p{Script=Han}+/gu, ' ')))
+      if (!identifiers.has(term)) return
       fragments.add(term)
       continue
     }
-    if (!/^\p{Script=Han}+$/u.test(term)) return
+    if (rank(fields, [term], term)) {
+      fragments.add(term)
+      continue
+    }
     const chars = Array.from(term)
     if (chars.length <= 2) return
-    for (const marker of term.match(/不允许|禁止|不是|没有|未|非|无|不|测试机|生产机|生产|预发布|测试环境/gu) ?? []) {
-      if (!rank(r, [marker], marker)) return
+    // Preserve the negated phrase as a unit. An unrelated 未 in 未来 cannot
+    // turn a positive 通过 into evidence for 未通过.
+    const negated = term.match(/(?:禁止|[没未非无不]).*$/u)?.[0]
+    if (negated && (negated.length === 1 || !rank(fields, [negated], negated))) return
+    for (const marker of term.match(/测试机|生产机|生产|预发布|测试环境/gu) ?? []) {
+      if (!rank(fields, [marker], marker)) return
     }
     const pairs = chars.slice(1).map((c, i) => chars[i]! + c)
-    const found = pairs.filter(pair => rank(r, [pair], pair) > 0)
+    const found = pairs.filter(pair => rank(fields, [pair], pair) > 0)
     if (found.length < Math.ceil(pairs.length / 2)) return
     for (const pair of found) fragments.add(pair)
   }
   const matched = [...fragments]
-  return { score: rank(r, matched, query), hit: { match_kind: 'cjk_candidate' as const, matched_fragments: matched } }
+  return { score: rank(fields, matched, query), hit: { match_kind: 'cjk_candidate' as const, matched_fragments: matched } }
 }
 
 function handoff(candidates: Candidate[]) {
@@ -498,7 +544,10 @@ function handoff(candidates: Candidate[]) {
       // Respect array commit order. Later corroboration may change updated_at.
       flags.delete(key)
       if (r.conditions.blocked === true) flags.set(key, item)
-    } else if (r.status === 'confirmed' && r.kind !== 'preference') {
+    }
+    // An approved excerpt can also be the latest test. Count both memberships
+    // while paging the exact revision only once.
+    if (r.status === 'confirmed' && r.kind !== 'preference' && r.kind !== 'working_plan') {
       buckets.decisions.push(item)
     }
   }
@@ -513,7 +562,12 @@ function handoff(candidates: Candidate[]) {
   for (let i = 0; i < length; i++) {
     for (const slot of slotOrder) {
       const item = buckets[slot][i]
-      if (item) ordered.push({ ...item, slot })
+      if (!item) continue
+      if (!item.slots) {
+        item.slots = []
+        ordered.push(item)
+      }
+      item.slots.push(slot)
     }
   }
   return { ordered, totals }
@@ -632,7 +686,9 @@ function renderPage(ctx: SnapshotContext, index: Index, q: PageQuery, readAt: st
     const info = { coverage, stop_reason, complete: !truncated, truncated, next_cursor: more ? token : null }
     if (!totals) return { ...info, items }
     const slots = groups<RecordRef[]>(() => [])
-    items.forEach((item, i) => slots[candidates[i]!.slot!].push(refOf(item)))
+    items.forEach((item, i) => {
+      for (const slot of candidates[i]!.slots!) slots[slot].push(refOf(item))
+    })
     const slot_counts = groups(k => ({ total: totals[k], returned: slots[k].length }))
     return { ...info, slot_counts, slots, items: items as Summary[] }
   }
@@ -672,17 +728,29 @@ function queryKey(target: Target, q: PageQuery) {
   })
 }
 
-function pageSearch(ctx: SnapshotContext, scope: Scope, q: PageQuery): QueryPage | PageError {
-  const problem = validateQuery(q)
-  if (problem) return problem
-  if (q.mode === 'handoff' && (scope.target.space !== 'project' ||
-      ctx.binding.bound_project_id !== scope.target.project_id)) return { error: 'unbound' }
-  const { cursor } = q
-  const request = queryKey(scope.target, q)
-  const identity = canonicalizeJson(ctx.binding)
+function pageRevision(ctx: SnapshotContext, scope: BoundScope, q: PageQuery) {
   const state = scope.target.space === 'project' ? ctx.projectState :
     scope.target.space === 'personal' ? ctx.personalState : ctx.globalState
-  const revision = canonicalizeJson([ctx.projectRegistered ?? null, ctx.registryRevision ?? null, state?.partition_rev ?? null])
+  const versions: unknown[] = [ctx.projectRegistered ?? null, ctx.registryRevision ?? null, state?.partition_rev ?? null]
+  // Personal summaries can consult a second partition in verifySource. Do not
+  // bind the cursor to changes in unrelated or inaccessible partitions.
+  if (scope.target.space === 'personal' && q.mode === 'filter') {
+    const hasLink = (id?: string) => scope.records.some(r => active(r) && r.linked_event_id && r.project_id === id)
+    if (hasLink()) versions.push(['global', ctx.globalState.partition_rev])
+    const project = ctx.projectState
+    if (project?.space === 'project' && hasLink(project.project_id) &&
+        validateTarget({ space: 'project', project_id: project.project_id }, scope.binding, ctx).ok) {
+      versions.push(['project', project.project_id, project.partition_rev])
+    }
+  }
+  return canonicalizeJson(versions)
+}
+
+function pageSearch(ctx: SnapshotContext, scope: BoundScope, q: PageQuery): QueryPage | PageError {
+  const { cursor } = q
+  const request = queryKey(scope.target, q)
+  const identity = canonicalizeJson(scope.binding)
+  const revision = pageRevision(ctx, scope, q)
   const now = ctx.readAt ?? new Date().toISOString()
   const current = parseUtcTimestampMs(now)
   if (current === undefined) return { error: 'unavailable', message: 'Snapshot clock is invalid' }
@@ -704,11 +772,15 @@ export function search(ctx: SnapshotContext, target: Target, query: Filter): Pag
 export function search(ctx: SnapshotContext, target: Target, query: PageQuery): QueryPage | PageError
 export function search(ctx: SnapshotContext, target: Target, query: SearchQuery): ReturnType<ReadModule['search']>
 export function search(ctx: SnapshotContext, target: Target, query: SearchQuery | PageQuery) {
-  const scope = readScope(ctx, target)
-  if ('error' in scope) return scope
   if (typeof query === 'object' && query && query.mode !== 'recent') {
     if (!isPlainObject(query) || !['handoff', 'scope_summary', 'filter'].includes(query.mode)) return invalid('query.mode')
+    const problem = validateQuery(query)
+    if (problem) return problem
+    const scope = resolveScope(ctx, target, query.mode === 'handoff' ? 'handoff' : 'search')
+    if ('error' in scope) return scope
     return pageSearch(ctx, scope, query)
   }
+  const scope = readScope(ctx, target)
+  if ('error' in scope) return scope
   return legacySearch(scope, query)
 }

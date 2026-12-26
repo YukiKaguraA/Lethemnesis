@@ -424,3 +424,92 @@ test('I05: a full first page gives each handoff slot a turn before a second plan
   }
   pageSize(first)
 })
+
+test('I05: tested observations always declare a boolean conditions gap in summaries and details', () => {
+  for (const [conditions, incomplete] of [
+    [{ environment: 'test', build: '42' }, false],
+    [{ environment: 'test', version: '1.0' }, false],
+    [{ environment: '   ', build: '42' }, true],
+    [{ environment: 'test', version: ' ', build: '\t' }, true],
+    [{ build: '42' }, true],
+  ] as const) {
+    const ctx = context([record(1, 'Check', { conditions })])
+    const handoff = search(ctx, project, { mode: 'handoff' })
+    const filter = search(ctx, project, { mode: 'filter' })
+    const single = get(ctx, project, 'R1', 1)
+    const batch = get(ctx, project, { refs: [{ id: 'R1', rev: 1 }] })
+    assert.ok('items' in handoff && 'items' in filter && 'item' in single && 'items' in batch)
+    const row = batch.items[0]!
+    assert.ok('item' in row)
+    for (const item of [handoff.items[0]!, filter.items[0]!, single.item, row.item]) {
+      assert.equal(item.conditions_incomplete, incomplete, JSON.stringify(conditions))
+    }
+  }
+})
+
+for (const [unit, budget] of [['A', 7500], ['𠀀', 24_000]] as const) {
+  test('I06: deferred batches make progress even on the ' + budget + ' boundary', () => {
+    const refs = ['R1', 'R2'].map(id => ({ id, rev: 1 }))
+    const make = (length: number) => context([1, 2].map(n => record(n, unit.repeat(length), {
+      kind: 'progress', stage: 'general',
+    })))
+    // Calibrate a single complete row just below one limit, including all metadata.
+    const size = (s: string) => budget === 7500 ? Array.from(s).length : Buffer.byteLength(s)
+    const base = size(JSON.stringify(get(make(1), project, { refs: refs.slice(0, 1) })))
+    const ctx = make(1 + Math.floor((budget - base - 8) / size(unit)))
+    for (const ref of refs) {
+      const one = get(ctx, project, { refs: [ref] })
+      assert.ok('items' in one && 'item' in one.items[0]!)
+      pageSize(one, 24_000)
+    }
+    const batch = get(ctx, project, { refs })
+    assert.ok('items' in batch)
+    pageSize(batch, 24_000)
+    assert.deepEqual(batch.items.map(row => row.ref), refs)
+    assert.deepEqual(batch.remaining_refs, refs)
+    assert.deepEqual(batch.single_only_refs, refs, 'a retry must not reproduce the same batch')
+    for (const ref of batch.single_only_refs) assert.ok('item' in get(ctx, project, ref.id, ref.rev))
+  })
+}
+
+test('I04: an unrelated occurrence of a negation character cannot negate a positive statement', () => {
+  for (const [terms, text] of [
+    ['没通过', '测试机实测通过'], ['未通过', '未来测试通过'],
+    ['节点复核未通过', '节点现场复核通过，未来安排发布'], ['不兼容', '不同环境都完全兼容'],
+    ['不得覆盖导入', '不同场景都允许覆盖导入'], ['非生产环境', '非常稳定的生产环境'],
+  ] as const) {
+    const result = search(context([record(1, text)]), project, { mode: 'filter', match: 'cjk', terms })
+    assert.ok('items' in result)
+    assert.deepEqual(result.items.map(r => r.id), [], terms)
+  }
+})
+
+test('I04: contiguous Han runs can expand around exact numbers, versions and identifiers', () => {
+  for (const token of ['42', 'v1.2', 'run_42.stage', 'alpha-beta']) {
+    const ctx = context([record(1, '构建' + token + '的导入功能完全兼容'),
+      record(2, '构建' + token + '1的导入功能完全兼容'), record(3, '构建其他导入兼容')])
+    const terms = '构建' + token + '导入兼容'
+    const exact = search(ctx, project, { mode: 'filter', terms })
+    const near = search(ctx, project, { mode: 'filter', terms, match: 'cjk' })
+    assert.ok('items' in near && 'items' in exact)
+    assert.deepEqual(exact.items, [])
+    assert.deepEqual(near.items.map(r => [r.id, r.match_kind]), [['R1', 'cjk_candidate']], token)
+    assert.ok(near.items[0]!.matched_fragments?.includes(token))
+  }
+})
+
+test('I05: a confirmed test counts in both eligible slots but occupies only one page position', () => {
+  const rows = [record(1, 'Accepted test', { status: 'confirmed' }),
+    record(2, 'Planned', { kind: 'decision', stage: 'planned', status: 'confirmed' })]
+  const ctx = context(rows)
+  const first = search(ctx, project, { mode: 'handoff', limit: 1 })
+  assert.ok('slots' in first && first.next_cursor)
+  assert.deepEqual(first.slots.tests, [{ id: 'R1', rev: 1 }])
+  assert.deepEqual(first.slots.decisions, first.slots.tests)
+  assert.deepEqual(first.slot_counts.decisions, { total: 2, returned: 1 })
+  const last = search(ctx, project, { mode: 'handoff', limit: 1, cursor: first.next_cursor })
+  assert.ok('slots' in last)
+  assert.deepEqual(last.slots.tests, [])
+  assert.deepEqual([...first.items, ...last.items].map(r => r.id), ['R1', 'R2'])
+  assert.equal(last.next_cursor, null)
+})
