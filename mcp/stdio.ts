@@ -23,8 +23,9 @@ import {
   FORBIDDEN_CALLER_FIELDS,
   PRODUCERS,
   RESERVED_PRODUCERS,
+  SESSION_ROLES,
 } from '../core/types.ts'
-import type { BindingContext, Producer, StorePort } from '../core/types.ts'
+import type { BindingContext, Producer, SessionRole, StorePort } from '../core/types.ts'
 import { isPlainObject } from '../core/policy.ts'
 import {
   DATA_DIR_ENV_VAR,
@@ -42,6 +43,10 @@ export const PRODUCER_ENV_VAR = 'LETHEMNESIS_PRODUCER' as const
 export const PROJECT_ID_ENV_VAR = 'LETHEMNESIS_PROJECT_ID' as const
 export const WORKSPACE_DIR_ENV_VAR = 'LETHEMNESIS_WORKSPACE_DIR' as const
 export const ALLOW_UNPINNED_PROJECTS_ENV_VAR = 'LETHEMNESIS_ALLOW_UNPINNED_PROJECTS' as const
+export const SESSION_ROLE_ENV_VAR = 'LETHEMNESIS_SESSION_ROLE' as const
+export const MAIN_SESSION_VERIFIED_ENV_VAR = 'LETHEMNESIS_MAIN_SESSION_VERIFIED' as const
+export const IS_BACKGROUND_ENV_VAR = 'LETHEMNESIS_IS_BACKGROUND' as const
+export const ALLOW_GLOBAL_FALLBACK_ENV_VAR = 'LETHEMNESIS_ALLOW_GLOBAL_FALLBACK' as const
 
 export interface BindingEnvConfig {
   readonly dataDir: string
@@ -52,11 +57,16 @@ export interface BindingEnvConfig {
   readonly project_id?: string
   readonly workspace_dir?: string
   readonly allow_unpinned_projects?: boolean
+  readonly session_role?: SessionRole
+  readonly main_session_verified?: boolean
+  readonly is_background?: boolean
+  readonly allow_global_fallback?: boolean
 }
 
 const ASCII_CONTROL_CHARS = /[\x00-\x1f\x7f]/
 const PRODUCER_SET: ReadonlySet<string> = new Set(PRODUCERS)
 const RESERVED_PRODUCER_SET: ReadonlySet<string> = new Set(RESERVED_PRODUCERS)
+const SESSION_ROLE_SET: ReadonlySet<string> = new Set(SESSION_ROLES)
 const FORBIDDEN_FIELD_SET: ReadonlySet<string> = new Set(FORBIDDEN_CALLER_FIELDS)
 
 function requireNonEmptyEnvString(value: string | undefined, varName: string): string {
@@ -67,6 +77,17 @@ function requireNonEmptyEnvString(value: string | undefined, varName: string): s
     throw new Error(`${varName} contains invalid control characters`)
   }
   return value.trim()
+}
+
+function parseOptionalStrictBooleanEnv(
+  value: string | undefined,
+  varName: string,
+): boolean | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  if (trimmed === '1') return true
+  if (trimmed === '0') return false
+  throw new Error(`${varName} must be "1" or "0" when set`)
 }
 
 export function parseBindingConfigFromEnv(
@@ -112,6 +133,31 @@ export function parseBindingConfigFromEnv(
 
   const allowUnpinnedProjects = env[ALLOW_UNPINNED_PROJECTS_ENV_VAR]?.trim() === '1'
 
+  let sessionRole: SessionRole | undefined
+  const rawSessionRole = env[SESSION_ROLE_ENV_VAR]
+  if (rawSessionRole !== undefined) {
+    const trimmed = rawSessionRole.trim()
+    if (!SESSION_ROLE_SET.has(trimmed)) {
+      throw new Error(
+        `${SESSION_ROLE_ENV_VAR} must be one of: ${SESSION_ROLES.join(', ')}`,
+      )
+    }
+    sessionRole = trimmed as SessionRole
+  }
+
+  const mainSessionVerified = parseOptionalStrictBooleanEnv(
+    env[MAIN_SESSION_VERIFIED_ENV_VAR],
+    MAIN_SESSION_VERIFIED_ENV_VAR,
+  )
+  const isBackground = parseOptionalStrictBooleanEnv(
+    env[IS_BACKGROUND_ENV_VAR],
+    IS_BACKGROUND_ENV_VAR,
+  )
+  const allowGlobalFallback = parseOptionalStrictBooleanEnv(
+    env[ALLOW_GLOBAL_FALLBACK_ENV_VAR],
+    ALLOW_GLOBAL_FALLBACK_ENV_VAR,
+  )
+
   return {
     dataDir,
     actor_id: actorId,
@@ -121,6 +167,10 @@ export function parseBindingConfigFromEnv(
     ...(projectId !== undefined ? { project_id: projectId } : {}),
     ...(workspaceDir !== undefined ? { workspace_dir: workspaceDir } : {}),
     allow_unpinned_projects: allowUnpinnedProjects,
+    ...(sessionRole !== undefined ? { session_role: sessionRole } : {}),
+    ...(mainSessionVerified !== undefined ? { main_session_verified: mainSessionVerified } : {}),
+    ...(isBackground !== undefined ? { is_background: isBackground } : {}),
+    ...(allowGlobalFallback !== undefined ? { allow_global_fallback: allowGlobalFallback } : {}),
   }
 }
 
@@ -156,6 +206,14 @@ export async function resolveEffectiveBinding(
     instance: config.instance,
     producer: config.producer,
     ...(boundProjectId !== undefined ? { bound_project_id: boundProjectId } : {}),
+    ...(config.session_role !== undefined ? { session_role: config.session_role } : {}),
+    ...(config.main_session_verified !== undefined
+      ? { main_session_verified: config.main_session_verified }
+      : {}),
+    ...(config.is_background !== undefined ? { is_background: config.is_background } : {}),
+    ...(config.allow_global_fallback !== undefined
+      ? { allow_global_fallback: config.allow_global_fallback }
+      : {}),
   }
 }
 

@@ -1,5 +1,9 @@
 # DSH Desktop binding & access
 
+> **v0.1.5 addendum (2026-12-26):** the `working_plan` main-session guard, managed
+> entry and H01/H02 live notes are in
+> [Trusted main-session guard (v0.1.5)](#trusted-main-session-guard-v015) below.
+
 **Status:** live-verified on DSH Desktop `0.3.0-rc.5` against commit
 `404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). The latest
 run covers strict binding, per-partition review links and restart replay
@@ -276,3 +280,116 @@ its four `mcp__<serverName>__brief|search|get|propose` tools.
   security API the page uses).
 - Task-end, pre-compaction and Stop hook triggers — not in the v0.1 contract;
   deferred to v0.1.5 and untested.
+
+## Trusted main-session guard (v0.1.5)
+
+2026-12-26, DSH Desktop `0.3.0-rc.5`, `desktop` profile, Node.js `26.4.0`, on top of
+`65d82ccb4bcc3fac6a1d77dae53b9d11af32422b`. All content was synthetic and
+temporary; no real data or account state was used. The temporary bundle, config
+rows and daemon were removed and the profile restored. DSH acceptance is still the
+independent reviewer's call; these are the DSH-side receipts requested by H01/H02.
+
+### What the Host adds
+
+DSH still exposes the same Host-global MCP server and adapter process to every
+agent, and `subagent` / `subagent_fork` still inherit the parent preset tools. The
+new boundary is at the Host before dispatch:
+
+- `integrations/dsh/host-guard` is a Host-only DSH bundle. Its `ctx.tools.guard`
+  reads the live `exec.agent.session.header` and allows reads (`brief`, `search`,
+  `get`) for all sessions. It allows writes (any other tool, including `propose`)
+  only for a **plain main session**: integer `delegationDepth === 0`, no `origin`,
+  no `parentSession`, and not seeded. Missing headers, a missing depth, subagent,
+  side, rewind and unknown callers are never treated as main.
+- The guard derives its prefix from the configured `serverName`
+  (`mcp__<serverName>__`). Alias server names therefore get the same guard; optional
+  `toolPrefixes` adds extra prefixes for a site with several controlled entries.
+- With `server` configured, the plugin registers the MCP entry via
+  `ctx.mcpManager.register(...)` and forces the main binding env
+  (`LETHEMNESIS_HOST=dsh`, `LETHEMNESIS_PRODUCER=agent_direct`,
+  `LETHEMNESIS_SESSION_ROLE=main`, `LETHEMNESIS_MAIN_SESSION_VERIFIED=1`). The
+  registration lives for the plugin's lifetime: removing/disabling the guard
+  withdraws the entry instead of leaving a main-verified shared entry behind.
+- `mcp/stdio.ts` reads those session fields from startup env only; they are not MCP
+  schema options. Optional `LETHEMNESIS_SESSION_ROLE` (`main|subagent|worker|unknown`),
+  `LETHEMNESIS_MAIN_SESSION_VERIFIED`, `LETHEMNESIS_IS_BACKGROUND` and
+  `LETHEMNESIS_ALLOW_GLOBAL_FALLBACK` accept strict `0`/`1` for booleans and fail
+  startup on invalid values; absent means unverified. Never put a main-verified
+  flag on a plain shared `mcp-manager` row.
+
+See [`docs/decisions/0002-dsh-main-session-guard.md`](../docs/decisions/0002-dsh-main-session-guard.md)
+and the [bundle README](dsh/host-guard/README.md) for install/config details.
+
+### H01 live matrix
+
+| Caller / entry | Attempt | Actual result |
+|---|---|---|
+| Main session through managed `mcp__lethemnesis__propose` | `working_plan` in pinned `demo-a` | `{"status":"recorded","id":"R1","rev":1,"reasons":[]}` |
+| `subagent` (`h01v2-child`) through managed entry | `search`, then `working_plan` propose | read returned R1; propose: `Error: MAIN_SESSION_REQUIRED: only a verified main session may write through this memory entry; subagents may read only.` |
+| `subagent_fork` (`h01v2-fork`) through managed entry | `working_plan` propose | same `MAIN_SESSION_REQUIRED` error; no record |
+| Main session through alias serverName `lethemnesis_alias_h01` | `working_plan` in pinned `demo-a` | recorded `R2`, proving the guard prefix follows the real serverName |
+| `subagent` (`h01v2-alias-child`) through alias entry | `working_plan` propose | same `MAIN_SESSION_REQUIRED`; no record |
+| Contrast entry with no main/session flags (`lethemnesis_unverified`) | `working_plan` propose | `{"error":"unavailable","message":"working_plan writes require a verified main session"}` |
+| Contrast entry with `LETHEMNESIS_SESSION_ROLE=worker` | ordinary observation write | `{"error":"unavailable","message":"Background, worker, and subagent sessions are not permitted to propose writes"}` |
+| Contrast entry with `LETHEMNESIS_IS_BACKGROUND=1` | personal episode write | same role/background `unavailable` |
+| Main entry pinned to `demo-a`, target project `demo-b` (registered at another temp workspace) | `working_plan` | `{"error":"unbound","message":"Target project \"demo-b\" does not match bound project"}` |
+| Remove the guard bundle while the managed entry is active | HMR tool withdrawal | the alias entry/adapter disappeared with the bundle; only the three contrast entries remained; no guard-less main entry |
+
+No child record or receipt was added: after both child attempts, a main search for
+`H01 v2` still returned only the main-session `R1`. The spawned children saw the
+`propose` tool in their tool list, but the Host refused the call before stdout MCP
+dispatch. The actual guard error text is the `Error: MAIN_SESSION_REQUIRED: ...`
+string above (the structured code/name is `MAIN_SESSION_REQUIRED` /
+`LethemnesisHostGuardError`).
+
+These cover the positive main path, inherited same-preset `subagent` and `fork`,
+serverName alias, unverified/worker/background bindings and fixed-workspace mismatch.
+The plain "unknown/no Agent" and "PTC nested call" branches are covered by the
+host-guard unit tests (the evaluation does not depend on `exec.parent`), not by a
+live DSH caller: this desktop profile exposes no Agent-less tool call and no PTC root
+tool. A real DSH worker session is likewise represented by the core-supported
+`session_role=worker` / `is_background=1` contrast entries, not a separate DSH
+worker origin. A transient HMR race under concurrent calls during plugin reload was
+not stress-tested; the lifecycle-owned registration was verified by removing the
+bundle.
+
+### H02: real DSH-visible declarations, responses and spill
+
+The current base still uses the four pre-Batch-3 read declarations (the new scoped
+handoff/filter/scope read modes are on the separate read branch and are not yet wired
+through `mcp/stdio.ts`). At request seq `3307` of the real test session DSH delivered
+exactly four tools for the managed alias entry:
+
+| Tool name | Description length |
+|---|---:|
+| `mcp__lethemnesis_alias_h01__brief` | 109 |
+| `mcp__lethemnesis_alias_h01__search` | 124 |
+| `mcp__lethemnesis_alias_h01__get` | 186 |
+| `mcp__lethemnesis_alias_h01__propose` | 120 |
+
+The actual model-visible result text (read back from the DSH `tool/result` events,
+not from a hand-made mock):
+
+- normal `get(R3)` with the full synthetic record: **35,443 characters**, no spill
+  notice; the complete JSON was visible;
+- `get(R4)` with a `conditions.pad` of 100,000 `A`s: the complete stored result file
+  was **103,548 bytes**, while the model saw **49,929 characters** including the
+  notice `(Omitted 53748 bytes. Full formatted result stored at: ...get.txt. Use read
+  with offset/limit, or grep this path to search within it.)`. The head began with the
+  JSON record and the tail ended with `source_warning`; the middle `pad` content was
+  cut, so this is middle truncation with head/tail retention (DSH `spill-policy`,
+  `maxInlineTokens: 12500`), not a full loss.
+
+Recovery judgment with no file-read permission: the visible text alone identifies
+the omitted byte count and gives a recovery path, but does not contain the omitted
+middle. A model without read access must report the response as partial, must not
+infer the omitted `pad`/field content, and must not claim to have read the stored
+file. In this run the Desktop profile did have read access and the stored file was
+checked to be 103,548 bytes. The "read removed" H02 scenario was therefore a
+judgment from the visible receipt, not a separate restricted-profile run.
+
+H02 must be rerun for the final Batch-3 read interface (handoff/filter/
+scope_summary, batched reads, budgets and cursor) once that branch is wired into the
+MCP adapter; the numbers above are the real DSH host receipt for the current base
+and are not a substitute for that final response-contract check. `tool-result-pruner`
+was inactive in this profile; the spill came from the Host's `spill-policy`.
