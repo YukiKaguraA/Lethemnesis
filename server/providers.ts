@@ -59,6 +59,7 @@ import {
   getRegistryFilePath,
   getRestoreMarkerPath,
   normalizeProjectPath,
+  upgradeLegacyV01PartitionState,
   validatePartitionState,
   validateProjectRegistry,
   writeJsonAtomic,
@@ -638,7 +639,35 @@ export const provisionalReadModule: ReadModule = {
   },
 }
 
+function sanitizeProvisionalExportPartition(state: PartitionState): PartitionState {
+  const operations = Object.fromEntries(
+    Object.entries(state.operations).map(([k, receipt]) => {
+      const { review_url: _stripLiveUrl, ...cleanResult } = receipt.result
+      return [k, { ...receipt, result: cleanResult }]
+    }),
+  )
+  const proposals = state.proposals.map((p) => ({
+    ...p,
+    origin: p.origin ?? 'agent_propose',
+  }))
+  return {
+    ...state,
+    proposals,
+    operations,
+  }
+}
+
 function validateBundlePartitionRecordsAndProposals(state: PartitionState): string | undefined {
+  for (const [, receipt] of Object.entries(state.operations)) {
+    if ('review_url' in receipt.result && receipt.result.review_url !== undefined) {
+      return 'Exported v0.1.5 operation receipts must not carry live review_url'
+    }
+  }
+  for (const [, oa] of Object.entries(state.owner_actions)) {
+    if (oa.committed_partition_rev > state.partition_rev) {
+      return `Owner action ${oa.owner_action_id} committed_partition_rev exceeds partition_rev`
+    }
+  }
   for (const rec of state.records) {
     if (!SPACE_SET.has(rec.space)) return `Invalid record space: ${String(rec.space)}`
     if (!KIND_SET.has(rec.kind)) return `Invalid record kind: ${String(rec.kind)}`
@@ -648,6 +677,12 @@ function validateBundlePartitionRecordsAndProposals(state: PartitionState): stri
     }
     if (!PRODUCER_SET.has(rec.producer)) return `Invalid record producer: ${String(rec.producer)}`
     if (rec.space !== state.space) return `Record ${rec.id} space mismatch`
+    if (rec.kind === 'working_plan' && state.space !== 'project') {
+      return `Record ${rec.id} working_plan is restricted to project space`
+    }
+    if (rec.kind === 'episode' && state.space !== 'personal') {
+      return `Record ${rec.id} episode is restricted to personal space`
+    }
     if ('excerpt_of' in (rec as unknown as Record<string, unknown>)) {
       return `Record ${rec.id} must not store private excerpt_of locator`
     }
@@ -731,7 +766,8 @@ function validateBundleImpl(raw: unknown): BundleValidationResult {
   if (!isPlainObject(raw)) {
     return { ok: false, message: 'Export bundle must be a JSON object' }
   }
-  if (raw['schema_version'] !== SCHEMA_VERSION) {
+  const isLegacyV01 = raw['schema_version'] === '0.1'
+  if (raw['schema_version'] !== SCHEMA_VERSION && !isLegacyV01) {
     return {
       ok: false,
       message: `Unsupported export bundle schema_version: ${String(raw['schema_version'])}`,
@@ -832,14 +868,13 @@ function validateBundleImpl(raw: unknown): BundleValidationResult {
     return { ok: false, message: 'Export bundle scopes.global disagrees with partitions.global' }
   }
 
+  let validatedGlobal: PartitionState | undefined
   if (hasGlobal) {
     try {
-      const validated = validatePartitionState(
-        partitionsRaw['global'],
-        { space: 'global' },
-        'invalid_state',
-      )
-      const detailErr = validateBundlePartitionRecordsAndProposals(validated)
+      validatedGlobal = isLegacyV01
+        ? upgradeLegacyV01PartitionState(partitionsRaw['global'], { space: 'global' })
+        : validatePartitionState(partitionsRaw['global'], { space: 'global' }, 'invalid_state')
+      const detailErr = validateBundlePartitionRecordsAndProposals(validatedGlobal)
       if (detailErr) return { ok: false, message: detailErr }
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
@@ -857,16 +892,23 @@ function validateBundleImpl(raw: unknown): BundleValidationResult {
       message: 'Export bundle scopes.project_ids disagrees with partitions.projects keys',
     }
   }
+  const validatedProjects: Record<string, PartitionState> = {}
   for (const pid of projectKeys) {
     try {
       assertValidPartitionId(pid, 'project_id')
-      const validated = validatePartitionState(
-        projectPartitions[pid],
-        { space: 'project', project_id: pid },
-        'invalid_state',
-      )
+      const validated = isLegacyV01
+        ? upgradeLegacyV01PartitionState(projectPartitions[pid], {
+            space: 'project',
+            project_id: pid,
+          })
+        : validatePartitionState(
+            projectPartitions[pid],
+            { space: 'project', project_id: pid },
+            'invalid_state',
+          )
       const detailErr = validateBundlePartitionRecordsAndProposals(validated)
       if (detailErr) return { ok: false, message: detailErr }
+      validatedProjects[pid] = validated
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }
@@ -883,22 +925,49 @@ function validateBundleImpl(raw: unknown): BundleValidationResult {
       message: 'Export bundle scopes.personal_actor_ids disagrees with partitions.personal keys',
     }
   }
+  const validatedPersonal: Record<string, PartitionState> = {}
   for (const aid of personalKeys) {
     try {
       assertValidPartitionId(aid, 'actor_id')
-      const validated = validatePartitionState(
-        personalPartitions[aid],
-        { space: 'personal', actor_id: aid },
-        'invalid_state',
-      )
+      const validated = isLegacyV01
+        ? upgradeLegacyV01PartitionState(personalPartitions[aid], {
+            space: 'personal',
+            actor_id: aid,
+          })
+        : validatePartitionState(
+            personalPartitions[aid],
+            { space: 'personal', actor_id: aid },
+            'invalid_state',
+          )
       const detailErr = validateBundlePartitionRecordsAndProposals(validated)
       if (detailErr) return { ok: false, message: detailErr }
+      validatedPersonal[aid] = validated
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }
   }
 
-  return { ok: true, bundle: raw as unknown as ExportBundle }
+  const normalizedBundle: ExportBundle = {
+    schema_version: SCHEMA_VERSION,
+    exported_at: raw['exported_at'] as string,
+    scopes: {
+      global: scopes['global'],
+      project_ids: scopeProjectIds,
+      personal_actor_ids: scopePersonalIds,
+    },
+    projects: (projectsRaw as Array<{ project_id: string; display_name?: string }>).map((p) =>
+      p.display_name !== undefined
+        ? { project_id: p.project_id, display_name: p.display_name }
+        : { project_id: p.project_id },
+    ),
+    partitions: {
+      ...(validatedGlobal !== undefined ? { global: validatedGlobal } : {}),
+      projects: validatedProjects,
+      personal: validatedPersonal,
+    },
+  }
+
+  return { ok: true, bundle: normalizedBundle }
 }
 
 /**
@@ -920,7 +989,9 @@ export const provisionalTransferModule: TransferModule = {
 
     let globalPartition: PartitionState | undefined
     if (includeGlobal) {
-      globalPartition = await store.loadPartition({ space: 'global' })
+      globalPartition = sanitizeProvisionalExportPartition(
+        await store.loadPartition({ space: 'global' }),
+      )
     }
 
     if (selection.project_id !== undefined && selection.project_id.trim().length > 0) {
@@ -942,10 +1013,12 @@ export const provisionalTransferModule: TransferModule = {
           ? { project_id: projectId, display_name: regEntry.display_name }
           : { project_id: projectId },
       )
-      projectPartitions[projectId] = await store.loadPartition({
-        space: 'project',
-        project_id: projectId,
-      })
+      projectPartitions[projectId] = sanitizeProvisionalExportPartition(
+        await store.loadPartition({
+          space: 'project',
+          project_id: projectId,
+        }),
+      )
     }
 
     if (
@@ -957,10 +1030,12 @@ export const provisionalTransferModule: TransferModule = {
         'actor_id',
       )
       personalActorIds.push(actorId)
-      personalPartitions[actorId] = await store.loadPartition({
-        space: 'personal',
-        actor_id: actorId,
-      })
+      personalPartitions[actorId] = sanitizeProvisionalExportPartition(
+        await store.loadPartition({
+          space: 'personal',
+          actor_id: actorId,
+        }),
+      )
     }
 
     return {

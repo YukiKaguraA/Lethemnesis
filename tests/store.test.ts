@@ -10,10 +10,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { SCHEMA_VERSION } from '../core/types.ts'
 import type {
   OperationReceipt,
+  OwnerActionReceipt,
   PartitionKey,
+  PartitionReadView,
   PartitionState,
+  PartitionTxLookup,
   ProposalEntry,
   RecordEntry,
+  StorePortV2,
 } from '../core/types.ts'
 import {
   DATA_DIR_ENV_VAR,
@@ -30,9 +34,12 @@ import {
   getRegistryFilePath,
   getRepoRoot,
   getRestoreMarkerPath,
+  makeWorkingPlanKey,
   registerProject,
   resolveDataDir,
   updateProjectAliases,
+  upgradeLegacyV01PartitionState,
+  validatePartitionState,
 } from '../core/store.ts'
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -986,11 +993,15 @@ test('(h) path traversal and Windows-forbidden partition IDs are strictly reject
               schema_version: SCHEMA_VERSION,
               space: 'project',
               project_id: badId,
+              partition_rev: 1,
               next_record_seq: 1,
               next_proposal_seq: 1,
               records: [],
               proposals: [],
               operations: {},
+              owner_actions: {},
+              pinned: null,
+              pin_history: [],
             },
           ),
         isInvalidIdError,
@@ -1023,5 +1034,426 @@ test('(h) path traversal and Windows-forbidden partition IDs are strictly reject
       () => store.loadPartition(corruptKey),
       (err: unknown) => err instanceof StoreError && err.code === 'corrupt_data',
     )
+  })
+})
+
+test('D01 (store): v0.1.5 schema validation rejects un-migrated v0.1 disk files while upgradeLegacyV01PartitionState upgrades cleanly in memory', async () => {
+  await withTwoFreshTempDirs(async (dirA) => {
+    assert.equal(SCHEMA_VERSION, '0.1.5')
+    const projectKey: PartitionKey = { space: 'project', project_id: 'demo-a' }
+    const globalKey: PartitionKey = { space: 'global' }
+    const personalKey: PartitionKey = { space: 'personal', actor_id: 'actor-a' }
+
+    const emptyProject = createEmptyPartitionState(projectKey)
+    assert.equal(emptyProject.schema_version, '0.1.5')
+    assert.equal(emptyProject.partition_rev, 1)
+    assert.deepEqual(emptyProject.owner_actions, {})
+    assert.equal(emptyProject.pinned, null)
+    assert.deepEqual(emptyProject.pin_history, [])
+
+    const emptyGlobal = createEmptyPartitionState(globalKey)
+    assert.equal(emptyGlobal.partition_rev, 1)
+    assert.deepEqual(emptyGlobal.owner_actions, {})
+    assert.equal('pinned' in emptyGlobal, false)
+    assert.equal('pin_history' in emptyGlobal, false)
+
+    const emptyPersonal = createEmptyPartitionState(personalKey)
+    assert.equal(emptyPersonal.partition_rev, 1)
+    assert.deepEqual(emptyPersonal.owner_actions, {})
+    assert.equal('pinned' in emptyPersonal, false)
+    assert.equal('pin_history' in emptyPersonal, false)
+
+    // Global and personal partitions MUST reject pinned/pin_history; project MUST require them
+    assert.throws(
+      () => validatePartitionState({ ...emptyGlobal, pinned: null }, globalKey, 'invalid_state'),
+      (err: unknown) => err instanceof StoreError && err.code === 'invalid_state',
+    )
+    assert.throws(
+      () => validatePartitionState({ ...emptyPersonal, pin_history: [] }, personalKey, 'invalid_state'),
+      (err: unknown) => err instanceof StoreError && err.code === 'invalid_state',
+    )
+    const missingProjectPinned = { ...emptyProject } as Record<string, unknown>
+    delete missingProjectPinned['pinned']
+    assert.throws(
+      () => validatePartitionState(missingProjectPinned, projectKey, 'invalid_state'),
+      (err: unknown) => err instanceof StoreError && err.code === 'invalid_state',
+    )
+
+    // Un-migrated v0.1 file on disk fails closed rather than silently mutating in place
+    const legacyV01Raw = {
+      schema_version: '0.1',
+      space: 'project',
+      project_id: 'demo-a',
+      next_record_seq: 2,
+      next_proposal_seq: 2,
+      records: [
+        makeSyntheticRecord({
+          id: 'D1',
+          rev: 1,
+          kind: 'decision',
+          stage: 'planned',
+          status: 'confirmed',
+          confirmed_at: '2026-12-23T09:00:00.000Z',
+          reviewer: 'owner',
+          operation_id: 'seed:D1@1',
+        }),
+      ],
+      proposals: [makeSyntheticProposal({ id: 'P1', operation_id: 'op-2' })],
+      operations: { 'op-2': makeSyntheticReceipt({ operation_id: 'op-2' }) },
+    }
+
+    const legacySnapshotJson = JSON.stringify(legacyV01Raw)
+    const projPath = getPartitionFilePath(dirA, projectKey)
+    await mkdir(path.dirname(projPath), { recursive: true })
+    await writeFile(projPath, legacySnapshotJson, 'utf8')
+
+    const store = createStore({ dataDir: dirA })
+    await assert.rejects(
+      () => store.loadPartition(projectKey),
+      (err: unknown) => err instanceof StoreError && err.code === 'corrupt_data',
+    )
+    assert.equal(await readFile(projPath, 'utf8'), legacySnapshotJson)
+
+    // Pure in-memory upgrade helper preserves IDs, seed gaps, sequences, and does not mutate input
+    const upgraded = upgradeLegacyV01PartitionState(legacyV01Raw, projectKey)
+    assert.equal(JSON.stringify(legacyV01Raw), legacySnapshotJson)
+    assert.equal(upgraded.schema_version, '0.1.5')
+    assert.equal(upgraded.partition_rev, 1)
+    assert.deepEqual(upgraded.owner_actions, {})
+    assert.equal(upgraded.pinned, null)
+    assert.deepEqual(upgraded.pin_history, [])
+    assert.equal(upgraded.records[0]?.id, 'D1')
+    assert.equal(upgraded.records[0]?.operation_id, 'seed:D1@1')
+    assert.equal(upgraded.proposals[0]?.origin, 'agent_propose')
+
+    // Reject v0.1 state polluted with v0.1.5 fields
+    assert.throws(
+      () => upgradeLegacyV01PartitionState({ ...legacyV01Raw, partition_rev: 2 }, projectKey),
+      (err: unknown) => err instanceof StoreError,
+    )
+  })
+})
+
+test('StorePortV2: openReadSnapshot isolation, release guard, transactPartition batch mutation (>2 rows), and indexed lookups', async () => {
+  await withTwoFreshTempDirs(async (dirA) => {
+    const store: StorePortV2 = createStore({ dataDir: dirA, maxCachedPartitions: 2 })
+    const projectKey: PartitionKey = { space: 'project', project_id: 'demo-a' }
+    const personalKey: PartitionKey = { space: 'personal', actor_id: 'actor-a' }
+    const globalKey: PartitionKey = { space: 'global' }
+
+    await registerProject(store, {
+      project_id: 'demo-a',
+      display_name: 'Demo A',
+      paths: [path.join(dirA, 'repo-demo-a')],
+      now: '2026-12-25T00:00:00Z',
+    })
+
+    // Seed personal partition to verify preloadPersonalActorId in BoundTxAux
+    await store.transactPartition(personalKey, () => ({
+      commit: true,
+      value: undefined,
+      mutation: {
+        next_record_seq: 2,
+        upsert_records: [
+          makeSyntheticRecord({
+            id: 'E1',
+            rev: 1,
+            space: 'personal',
+            project_id: 'demo-a',
+            owner_actor_id: 'actor-a',
+            kind: 'episode',
+            stage: 'general',
+            status: 'normal',
+            actor_id: 'actor-a',
+            operation_id: 'op-ep-1',
+          }),
+        ],
+      },
+    }))
+
+    // Pure non-committing transaction must NOT increment partition_rev or create disk file
+    const dryRunRev = await store.transactPartition(
+      projectKey,
+      (view, aux) => {
+        assert.equal(view.partition_rev, 1)
+        assert.equal(aux.isProjectRegistered('demo-a'), true)
+        assert.equal(aux.isProjectRegistered('unknown-proj'), false)
+        assert.equal(aux.getPersonalView('actor-a')?.getRecord('E1', 1)?.id, 'E1')
+        return { commit: false, value: view.partition_rev }
+      },
+      { preloadPersonalActorId: 'actor-a' },
+    )
+    assert.equal(dryRunRev, 1)
+    assert.equal(existsSync(getPartitionFilePath(dirA, projectKey)), false)
+
+    // Multi-row batch commit (>2 records & >2 proposals + receipts + pin) increments partition_rev once (1 -> 2)
+    const wpKey = makeWorkingPlanKey('demo-a', 'storage.format', { build: '42', environment: 'test' })
+    const ownerReceiptKey = JSON.stringify(['synthetic-owner', 'owner-op-1'])
+    const ownerReceipt: OwnerActionReceipt = {
+      owner_action_id: 'W1',
+      reviewer: 'synthetic-owner',
+      owner_operation_id: 'owner-op-1',
+      action: 'pin',
+      recorded_at: '2026-12-25T01:00:00Z',
+      payload_hash: 'a'.repeat(64),
+      committed_partition_rev: 2,
+      target_ref: { id: 'D1', rev: 1 },
+      result: { ok: true },
+    }
+
+    await store.transactPartition(projectKey, (view) => {
+      assert.equal(view.partition_rev, 1)
+      return {
+        commit: true,
+        value: 'committed-batch',
+        mutation: {
+          next_record_seq: 5,
+          next_proposal_seq: 4,
+          upsert_records: [
+            makeSyntheticRecord({
+              id: 'D1',
+              rev: 1,
+              kind: 'decision',
+              stage: 'planned',
+              status: 'confirmed',
+              topic: 'import.default',
+              conditions: {},
+              conclusion_category: 'decision',
+              conclusion_key: 'conclusion:import.default',
+              confirmed_at: '2026-12-25T01:00:00Z',
+              reviewer: 'synthetic-owner',
+              operation_id: 'seed:D1@1',
+            }),
+            makeSyntheticRecord({ id: 'R1', rev: 1, status: 'superseded', superseded_by: { id: 'R1', rev: 2 }, superseded_at: '2026-12-25T01:00:00Z', supersede_reason: 'rev2' }),
+            makeSyntheticRecord({ id: 'R1', rev: 2, status: 'normal', replaces: { id: 'R1', rev: 1 }, text: 'Updated observation rev 2' }),
+            makeSyntheticRecord({
+              id: 'R2',
+              rev: 1,
+              kind: 'working_plan',
+              stage: 'general',
+              status: 'normal',
+              topic: 'storage.format',
+              conditions: { environment: 'test', build: '42' },
+              working_plan_key: wpKey,
+              based_on: [{ id: 'D1', rev: 1 }],
+              change_reason: 'Initial working plan',
+              operation_id: 'op-wp-1',
+            }),
+          ],
+          upsert_proposals: [
+            makeSyntheticProposal({ id: 'P1', status: 'rejected', reviewed_at: '2026-12-25T00:30:00Z', reviewer: 'synthetic-owner' }),
+            makeSyntheticProposal({
+              id: 'P2',
+              origin: 'owner_reopen',
+              operation_id: undefined,
+              owner_action_id: 'W0',
+              owner_initiated_by: 'synthetic-owner',
+              status: 'pending',
+              reopened_from: { proposal_id: 'P1', candidate_rev: 1 },
+            }),
+            makeSyntheticProposal({ id: 'P3', status: 'pending', topic: 'third' } as unknown as Partial<ProposalEntry>),
+          ],
+          put_operation: {
+            key: 'op-key-1',
+            receipt: makeSyntheticReceipt({ operation_id: 'op-wp-1', result: { status: 'recorded', id: 'R2', rev: 1, reasons: [] } }),
+          },
+          put_owner_action: {
+            key: ownerReceiptKey,
+            receipt: ownerReceipt,
+          },
+          next_pinned: { id: 'D1', rev: 1 },
+          append_pin_events: [
+            { action: 'pin', id: 'D1', rev: 1, owner_action_id: 'W1', reviewer: 'synthetic-owner', timestamp: '2026-12-25T01:00:00Z' },
+          ],
+        },
+      }
+    })
+
+    // Open consistent ReadSnapshot at partition_rev = 2
+    const snap = await store.openReadSnapshot([globalKey, projectKey, personalKey], {
+      readAt: '2026-12-25T02:00:00Z',
+    })
+    assert.equal(snap.readAt, '2026-12-25T02:00:00Z')
+    assert.ok(snap.registry.projects['demo-a'])
+
+    const projViewAtRev2 = snap.getPartition(projectKey)
+    assert.ok(projViewAtRev2)
+    assert.equal(projViewAtRev2.partition_rev, 2)
+    assert.deepEqual(projViewAtRev2.pinned, { id: 'D1', rev: 1 })
+    assert.deepEqual(
+      projViewAtRev2.getRecordVersions('R1').map((r) => r.rev),
+      [1, 2],
+    )
+    assert.equal(projViewAtRev2.getRecord('R1')?.rev, 2)
+    assert.equal(projViewAtRev2.getRecord('R1', 1)?.status, 'superseded')
+    assert.deepEqual(
+      projViewAtRev2.getRecordsByRefs([{ id: 'D1', rev: 1 }, { id: 'MISSING', rev: 1 }]).map((r) => r?.id),
+      ['D1', undefined],
+    )
+    assert.equal(projViewAtRev2.queryVisibleRecords().length, 3)
+    assert.equal(projViewAtRev2.listProposals('pending').length, 2)
+
+    // Mutate project partition to rev = 3 while snap is still open -> snap MUST still see rev = 2!
+    await store.transactPartition(projectKey, (view) => {
+      assert.equal(view.partition_rev, 2)
+      assert.equal(view.hasRecordId('D1'), true)
+      assert.equal(view.hasRecordId('NOPE'), false)
+      assert.equal(view.hasProposalId('P2'), true)
+      assert.equal(view.getOperationReceipt('op-key-1')?.operation_id, 'op-wp-1')
+      assert.equal(view.getOwnerActionReceipt(ownerReceiptKey)?.owner_action_id, 'W1')
+      assert.equal(view.getLatestRecord('R1')?.rev, 2)
+      assert.equal(view.findReopenedSuccessor('P1')?.id, 'P2')
+      assert.equal(view.findActiveByConclusionKey('conclusion:import.default')?.id, 'D1')
+      assert.equal(view.findActiveByConclusionKey('conclusion:import.default', 'D1'), undefined)
+      assert.equal(view.findLatestByWorkingPlanKey(wpKey)?.id, 'R2')
+      return {
+        commit: true,
+        value: undefined,
+        mutation: {
+          next_pinned: null,
+          append_pin_events: [{ action: 'unpin', id: 'D1', rev: 1, owner_action_id: 'W1' }],
+        },
+      }
+    })
+
+    // Snapshot isolation holds across concurrent commit
+    assert.equal(snap.getPartition(projectKey)?.partition_rev, 2)
+    assert.deepEqual(snap.getPartition(projectKey)?.pinned, { id: 'D1', rev: 1 })
+    assert.equal((await store.loadPartition(projectKey)).partition_rev, 3)
+    assert.equal((await store.loadPartition(projectKey)).pinned, null)
+
+    // Releasing snapshot blocks further reads from it
+    snap.release()
+    assert.throws(
+      () => snap.getPartition(projectKey),
+      (err: unknown) => err instanceof StoreError && err.code === 'invalid_state',
+    )
+  })
+})
+
+test('D04 (store): 5-stage fault injection (before_write, before_sync, before_reread, before_replace, after_replace) and external tamper cache invalidation', async () => {
+  await withTwoFreshTempDirs(async (dirA) => {
+    const key: PartitionKey = { space: 'project', project_id: 'demo-fault' }
+    let injectStage: 'before_write' | 'before_sync' | 'before_reread' | 'before_replace' | 'after_replace' | null = null
+
+    const store = createStore({
+      dataDir: dirA,
+      onWriteStage: async (stage) => {
+        if (injectStage === stage) {
+          throw new Error(`injected fault at ${stage}`)
+        }
+      },
+    })
+
+    // Initial commit -> partition_rev = 2, warm in cache
+    await store.transactPartition(key, () => ({
+      commit: true,
+      value: undefined,
+      mutation: {
+        next_record_seq: 2,
+        upsert_records: [makeSyntheticRecord({ id: 'R1', rev: 1, project_id: 'demo-fault', operation_id: 'op-init' })],
+        put_operation: {
+          key: 'op-init',
+          receipt: makeSyntheticReceipt({ operation_id: 'op-init', result: { status: 'recorded', id: 'R1', rev: 1, reasons: [] } }),
+        },
+      },
+    }))
+
+    const targetPath = getPartitionFilePath(dirA, key)
+    const committedRev2Raw = await readFile(targetPath, 'utf8')
+
+    // Pre-replace faults MUST leave both disk AND warm in-memory cache at partition_rev = 2
+    const preCommitStages = ['before_write', 'before_sync', 'before_reread', 'before_replace'] as const
+    for (const stage of preCommitStages) {
+      injectStage = stage
+      await assert.rejects(
+        () =>
+          store.transactPartition(key, () => ({
+            commit: true,
+            value: undefined,
+            mutation: {
+              next_record_seq: 3,
+              upsert_records: [makeSyntheticRecord({ id: 'R2', rev: 1, project_id: 'demo-fault', operation_id: `op-fail-${stage}` })],
+            },
+          })),
+        new RegExp(`injected fault at ${stage}`),
+      )
+      injectStage = null
+
+      // Disk unchanged and zero .tmp leftovers
+      assert.equal(await readFile(targetPath, 'utf8'), committedRev2Raw)
+      assert.deepEqual(await readdir(path.dirname(targetPath)), ['demo-fault.json'])
+
+      // Warm cache MUST match disk (rev = 2, only R1)
+      const snap = await store.openReadSnapshot([key])
+      const view: PartitionReadView = snap.getPartition(key)!
+      assert.equal(view.partition_rev, 2)
+      assert.equal(view.state.records.length, 1)
+      assert.equal(view.getRecord('R2'), undefined)
+      snap.release()
+    }
+
+    // Stage 5: after_replace (atomic rename succeeded on disk, error thrown before caller gets response)
+    injectStage = 'after_replace'
+    const runIdempotentWrite = () =>
+      store.transactPartition(key, (view: PartitionTxLookup) => {
+        const existing = view.getOperationReceipt('op-after-replace')
+        if (existing) {
+          return { commit: false, value: { replayed: true, receipt: existing.result, rev: view.partition_rev } }
+        }
+        return {
+          commit: true,
+          value: {
+            replayed: false,
+            receipt: { status: 'recorded' as const, id: 'R2', rev: 1, reasons: [] },
+            rev: view.partition_rev + 1,
+          },
+          mutation: {
+            next_record_seq: 3,
+            upsert_records: [makeSyntheticRecord({ id: 'R2', rev: 1, project_id: 'demo-fault', operation_id: 'op-after-replace' })],
+            put_operation: {
+              key: 'op-after-replace',
+              receipt: makeSyntheticReceipt({
+                operation_id: 'op-after-replace',
+                result: { status: 'recorded', id: 'R2', rev: 1, reasons: [] },
+              }),
+            },
+          },
+        }
+      })
+
+    await assert.rejects(runIdempotentWrite, /injected fault at after_replace/)
+    injectStage = null
+
+    // Retry with same operation_id replays receipt from committed rev = 3 without creating rev = 4
+    const retryRes = await runIdempotentWrite()
+    assert.equal(retryRes.replayed, true)
+    assert.equal(retryRes.rev, 3)
+    assert.equal(retryRes.receipt.id, 'R2')
+    const diskState = JSON.parse(await readFile(targetPath, 'utf8')) as PartitionState
+    assert.equal(diskState.partition_rev, 3)
+    assert.equal(diskState.records.length, 2)
+
+    // External tamper on disk while store cache is warm:
+    // 1) Valid external edit -> cache invalidates via stat check and reloads new partition_rev = 9
+    const externallyEdited: PartitionState = { ...diskState, partition_rev: 9 }
+    await writeFile(targetPath, `${JSON.stringify(externallyEdited, null, 2)}\n`, 'utf8')
+    const afterExternalValid = await store.openReadSnapshot([key])
+    assert.equal(afterExternalValid.getPartition(key)?.partition_rev, 9)
+    afterExternalValid.release()
+
+    // 2) Corrupt external edit -> cache invalidates and fails closed with corrupt_data
+    await writeFile(targetPath, '{ tampered corrupt json', 'utf8')
+    await assert.rejects(
+      () => store.openReadSnapshot([key]),
+      (err: unknown) => err instanceof StoreError && err.code === 'corrupt_data',
+    )
+
+    // 3) External deletion -> cache invalidates and serves clean empty partition (rev = 1)
+    await rm(targetPath)
+    const afterDelete = await store.openReadSnapshot([key])
+    assert.equal(afterDelete.getPartition(key)?.partition_rev, 1)
+    assert.equal(afterDelete.getPartition(key)?.state.records.length, 0)
+    afterDelete.release()
   })
 })
