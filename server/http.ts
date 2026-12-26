@@ -1,5 +1,5 @@
 /**
- * Loopback HTTP server for Lethemnesis core & local review UI.
+ * Loopback HTTP server for Lethemnesis v0.1.5 core & local review UI.
  *
  * Security boundaries:
  * - Strictly listens on IPv4 loopback `127.0.0.1`.
@@ -10,9 +10,14 @@
  *      never interchangeable with `apiToken`.
  * - All GET routes are strictly read-only and validate `Host`.
  * - All `/api/review/*` POST routes enforce Host + Origin + X-Lethemnesis-Token + JSON Content-Type.
+ * - The 5 new v0.1.5 owner governance routes (`/api/review/{impact,reopen,correct,withdraw,pin}`)
+ *   strictly enforce `D2/contracts/owner.schema.json` (`additionalProperties: false`) and bind
+ *   reviewer identity exclusively from trusted local server context.
+ * - Uses `StorePortV2` (`openReadSnapshot` with guaranteed release for consistent reads and
+ *   `transactPartition` for single-partition atomic mutations).
  */
 
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import http from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -25,13 +30,18 @@ import type {
   BriefResult,
   ChangeInput,
   ExportScopeSelection,
+  OwnerGovernanceResult,
+  OwnerPinInput,
   PartitionKey,
   PartitionState,
   PersonalRecordLookup,
+  PinAuditEvent,
+  ProjectRegistry,
   ProjectRegistryEntry,
   ProposalEntry,
   ReadContext,
   RecordEntry,
+  RecordRef,
   RestoreBindingInput,
   ReviewAction,
   ReviewDecisionInput,
@@ -45,7 +55,16 @@ import {
   validateBinding,
   validateTarget,
 } from '../core/policy.ts'
-import { applyBatchReview, applyReviewDecision, reducePropose } from '../core/reduce.ts'
+import {
+  applyBatchReview,
+  applyOwnerCorrect,
+  applyOwnerPin,
+  applyOwnerReopen,
+  applyOwnerWithdraw,
+  applyReviewDecision,
+  computeOwnerImpact,
+  reducePropose,
+} from '../core/reduce.ts'
 import {
   JsonStore,
   StoreError,
@@ -55,10 +74,19 @@ import {
   getRepoRoot,
 } from '../core/store.ts'
 import type { StoreOptions } from '../core/store.ts'
+import { validateMcpToolArgs } from '../mcp/contract.ts'
 import { loadProviders } from './providers.ts'
-import type { ProviderOverrides, ProvisionalFlags, ResolvedProviders } from './providers.ts'
+import type {
+  ProviderOverrides,
+  ProvisionalFlags,
+  ReadCursorStore,
+  ResolvedProviders,
+} from './providers.ts'
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024
+const MAX_IMPACT_PREVIEWS = 512
+const BATCH_GET_MAX_BYTES = 24_000
+const BATCH_GET_MAX_CODEPOINTS = 7_500
 const CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 const REVIEW_ACTION_SET: ReadonlySet<string> = new Set(REVIEW_ACTIONS)
@@ -76,6 +104,23 @@ const FALLBACK_REVIEW_HTML = `<!doctype html>
 </html>
 `
 
+interface SnapshotReadContext extends ReadContext {
+  readonly readAt: string
+  readonly registryRevision: string
+  readonly cursors?: ReadCursorStore
+}
+
+interface StoredImpactPreview {
+  readonly impact_id: string
+  readonly reviewer: string
+  readonly partitionIdKey: string
+  readonly id: string
+  readonly rev: number
+  readonly intent: 'correct' | 'withdraw'
+  readonly impact_fingerprint: string
+  readonly partition_rev: number
+}
+
 export interface CoreHttpServerOptions {
   readonly dataDir: string
   readonly port?: number
@@ -84,6 +129,7 @@ export interface CoreHttpServerOptions {
   readonly instanceId?: string
   readonly apiToken?: string
   readonly webCsrfToken?: string
+  readonly localReviewer?: string
   readonly providers?: ProviderOverrides
   readonly now?: () => string
   readonly autoStart?: boolean
@@ -109,6 +155,7 @@ export interface CoreHttpServerHandle {
 export interface ReviewPendingItem {
   readonly proposal: ProposalEntry
   readonly partition_key: PartitionKey
+  readonly partition_rev: number
   readonly current_record: RecordEntry | null
   readonly current_conclusion: RecordEntry | null
   readonly conflict_group_key: string | null
@@ -118,6 +165,21 @@ export interface ReviewPendingItem {
 export interface ReviewHistoryItem {
   readonly proposal: ProposalEntry
   readonly partition_key: PartitionKey
+  readonly partition_rev: number
+  readonly reopenable: boolean
+  readonly reopened_as_id: string | null
+  readonly expected_target_rev: number | null
+}
+
+export interface ReviewConfirmedRecordItem {
+  readonly record: RecordEntry
+  readonly partition_key: PartitionKey
+  readonly partition_rev: number
+  readonly is_pinned: boolean
+  readonly can_pin: boolean
+  readonly prior_rev: number | null
+  readonly affected_plan_count: number
+  readonly competing_pending_count: number
 }
 
 export interface ReviewStateSnapshot {
@@ -125,10 +187,15 @@ export interface ReviewStateSnapshot {
   readonly projects: readonly ProjectRegistryEntry[]
   readonly pending: readonly ReviewPendingItem[]
   readonly history: readonly ReviewHistoryItem[]
+  readonly confirmed_records: readonly ReviewConfirmedRecordItem[]
+  readonly partition_revs: Readonly<Record<string, number>>
+  readonly pinned_by_partition: Readonly<Record<string, RecordRef | null>>
+  readonly pin_history_by_partition: Readonly<Record<string, readonly PinAuditEvent[]>>
   readonly personal_actors: readonly string[]
   readonly stats: {
     readonly pending_count: number
     readonly history_count: number
+    readonly confirmed_count: number
   }
 }
 
@@ -166,6 +233,62 @@ function serializePartitionKey(key: PartitionKey): string {
   return `personal:${key.actor_id}`
 }
 
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && /\S/.test(v)
+}
+
+function isPositiveSafeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 1
+}
+
+function hasExactOwnKeys(obj: Record<string, unknown>, allowed: readonly string[]): boolean {
+  const keys = Object.getOwnPropertyNames(obj).filter((k) => obj[k] !== undefined)
+  if (keys.length !== allowed.length) return false
+  const allowSet = new Set(allowed)
+  return keys.every((k) => allowSet.has(k))
+}
+
+function sanitizeServerBinding(binding: BindingContext): BindingContext {
+  const isBackground = binding.is_background === true
+  const verifiedMain =
+    !isBackground &&
+    binding.session_role === 'main' &&
+    binding.main_session_verified === true
+
+  return {
+    actor_id: binding.actor_id,
+    host: binding.host,
+    instance: binding.instance,
+    producer: binding.producer,
+    ...(binding.bound_project_id !== undefined
+      ? { bound_project_id: binding.bound_project_id }
+      : {}),
+    ...(binding.session_role !== undefined ? { session_role: binding.session_role } : {}),
+    ...(verifiedMain ? { main_session_verified: true } : {}),
+    ...(isBackground ? { is_background: true } : {}),
+    ...(binding.allow_global_fallback !== undefined
+      ? { allow_global_fallback: binding.allow_global_fallback }
+      : {}),
+  }
+}
+
+function extractMcpToolArgs(body: Record<string, unknown>): Record<string, unknown> {
+  const args: Record<string, unknown> = {}
+  for (const key of Object.getOwnPropertyNames(body)) {
+    if (key === 'binding') continue
+    args[key] = body[key]
+  }
+  return args
+}
+
+function fitsBatchGetBudget(value: unknown): boolean {
+  const json = JSON.stringify(value)
+  return (
+    Buffer.byteLength(json, 'utf8') <= BATCH_GET_MAX_BYTES &&
+    Array.from(json).length <= BATCH_GET_MAX_CODEPOINTS
+  )
+}
+
 function enrichReviewDecisionResult(
   result: ReviewDecisionResult,
   partitionKey: PartitionKey,
@@ -182,17 +305,31 @@ function enrichReviewDecisionResult(
   }
 }
 
-function parsePartitionKey(raw: unknown): { ok: true; key: PartitionKey } | { ok: false; message: string } {
+function parsePartitionKey(
+  raw: unknown,
+  options?: { readonly strict?: boolean; readonly projectOnly?: boolean },
+): { ok: true; key: PartitionKey } | { ok: false; message: string } {
   if (!isPlainObject(raw)) {
     return { ok: false, message: 'partition_key must be an object' }
   }
+  const strict = options?.strict === true
+  const projectOnly = options?.projectOnly === true
   const space = raw['space']
   if (space === 'global') {
+    if (projectOnly) {
+      return { ok: false, message: 'partition_key.space must be "project" for this route' }
+    }
+    if (strict && !hasExactOwnKeys(raw, ['space'])) {
+      return { ok: false, message: 'global partition_key must only contain "space"' }
+    }
     return { ok: true, key: { space: 'global' } }
   }
   if (space === 'project') {
+    if (strict && !hasExactOwnKeys(raw, ['space', 'project_id'])) {
+      return { ok: false, message: 'project partition_key must contain only "space" and "project_id"' }
+    }
     const pid = raw['project_id']
-    if (typeof pid !== 'string' || pid.trim().length === 0) {
+    if (!isNonEmptyString(pid)) {
       return { ok: false, message: 'project partition_key requires project_id' }
     }
     try {
@@ -205,8 +342,14 @@ function parsePartitionKey(raw: unknown): { ok: true; key: PartitionKey } | { ok
     }
   }
   if (space === 'personal') {
+    if (projectOnly) {
+      return { ok: false, message: 'partition_key.space must be "project" for this route' }
+    }
+    if (strict && !hasExactOwnKeys(raw, ['space', 'actor_id'])) {
+      return { ok: false, message: 'personal partition_key must contain only "space" and "actor_id"' }
+    }
     const aid = raw['actor_id']
-    if (typeof aid !== 'string' || aid.trim().length === 0) {
+    if (!isNonEmptyString(aid)) {
       return { ok: false, message: 'personal partition_key requires actor_id' }
     }
     try {
@@ -218,7 +361,28 @@ function parsePartitionKey(raw: unknown): { ok: true; key: PartitionKey } | { ok
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }
   }
-  return { ok: false, message: 'partition_key.space must be global, project, or personal' }
+  return {
+    ok: false,
+    message: projectOnly
+      ? 'partition_key.space must be "project"'
+      : 'partition_key.space must be global, project, or personal',
+  }
+}
+
+function parseStrictRecordRef(
+  raw: unknown,
+  label: string,
+): { ok: true; ref: RecordRef } | { ok: false; message: string } {
+  if (!isPlainObject(raw) || !hasExactOwnKeys(raw, ['id', 'rev'])) {
+    return { ok: false, message: `${label} must be an object with exact keys { id, rev }` }
+  }
+  if (!isNonEmptyString(raw['id'])) {
+    return { ok: false, message: `${label}.id must be a non-empty string` }
+  }
+  if (!isPositiveSafeInt(raw['rev'])) {
+    return { ok: false, message: `${label}.rev must be a positive integer` }
+  }
+  return { ok: true, ref: { id: raw['id'].trim(), rev: raw['rev'] } }
 }
 
 function parseDecideItem(raw: unknown): { ok: true; item: ParsedDecideItem } | { ok: false; message: string } {
@@ -277,6 +441,22 @@ function parseDecideItem(raw: unknown): { ok: true; item: ParsedDecideItem } | {
     note = rawNote
   }
 
+  let ownerOperationId: string | undefined
+  if (raw['owner_operation_id'] !== undefined) {
+    if (!isNonEmptyString(raw['owner_operation_id'])) {
+      return { ok: false, message: 'owner_operation_id must be a non-empty string when provided' }
+    }
+    ownerOperationId = raw['owner_operation_id'].trim()
+  }
+
+  let expectedPartitionRev: number | undefined
+  if (raw['expected_partition_rev'] !== undefined) {
+    if (!isPositiveSafeInt(raw['expected_partition_rev'])) {
+      return { ok: false, message: 'expected_partition_rev must be a positive integer when provided' }
+    }
+    expectedPartitionRev = raw['expected_partition_rev']
+  }
+
   return {
     ok: true,
     item: {
@@ -289,6 +469,10 @@ function parseDecideItem(raw: unknown): { ok: true; item: ParsedDecideItem } | {
         ...(expectedTargetRev !== undefined ? { expected_target_rev: expectedTargetRev } : {}),
         reviewer,
         ...(note !== undefined ? { note } : {}),
+        ...(ownerOperationId !== undefined ? { owner_operation_id: ownerOperationId } : {}),
+        ...(expectedPartitionRev !== undefined
+          ? { expected_partition_rev: expectedPartitionRev }
+          : {}),
       },
     },
   }
@@ -332,6 +516,28 @@ function sendText(
   } else {
     res.end(body)
   }
+}
+
+function sendGovernanceError(
+  res: ServerResponse,
+  error: Extract<OwnerGovernanceResult, { readonly ok: false }>,
+): void {
+  const status =
+    error.outcome === 'not_found' ? 404 : error.outcome === 'conflict' ? 409 : 400
+  sendJson(res, status, {
+    ok: false,
+    outcome: error.outcome,
+    ...(error.conflict_code !== undefined ? { conflict_code: error.conflict_code } : {}),
+    ...(error.current_partition_rev !== undefined
+      ? { current_partition_rev: error.current_partition_rev }
+      : {}),
+    ...(error.existing_id !== undefined ? { existing_id: error.existing_id } : {}),
+    ...(error.expected_rev !== undefined ? { expected_rev: error.expected_rev } : {}),
+    ...(error.current_rev !== undefined ? { current_rev: error.current_rev } : {}),
+    ...(error.current_pinned !== undefined ? { current_pinned: error.current_pinned } : {}),
+    ...(error.affected_plans !== undefined ? { affected_plans: error.affected_plans } : {}),
+    message: error.message,
+  })
 }
 
 async function readJsonBody(
@@ -507,10 +713,76 @@ function computePartitionPendingItems(
     return {
       proposal,
       partition_key: partitionKey,
+      partition_rev: state.partition_rev,
       current_record: currentRecord,
       current_conclusion: currentConclusion,
       conflict_group_key: groupKeyById.get(proposal.id) ?? null,
       mutually_exclusive_ids: peersById.get(proposal.id) ?? [],
+    }
+  })
+}
+
+function computePartitionConfirmedItems(
+  partitionKey: PartitionKey,
+  state: PartitionState,
+): ReviewConfirmedRecordItem[] {
+  const latestById = new Map<string, RecordEntry>()
+  const revsById = new Map<string, number[]>()
+  for (const r of state.records) {
+    const prev = latestById.get(r.id)
+    if (!prev || r.rev > prev.rev) {
+      latestById.set(r.id, r)
+    }
+    const list = revsById.get(r.id)
+    if (list) list.push(r.rev)
+    else revsById.set(r.id, [r.rev])
+  }
+
+  const activeWorkingPlans = Array.from(latestById.values()).filter(
+    (r) => r.kind === 'working_plan' && r.status === 'normal' && r.plan_closed !== true,
+  )
+  const pendingProposals = state.proposals.filter((p) => p.status === 'pending')
+  const pinned = partitionKey.space === 'project' ? (state.pinned ?? null) : null
+
+  const confirmed = state.records
+    .filter((r) => r.status === 'confirmed')
+    .slice()
+    .sort((a, b) => {
+      const aPinned = pinned !== null && pinned.id === a.id && pinned.rev === a.rev ? 1 : 0
+      const bPinned = pinned !== null && pinned.id === b.id && pinned.rev === b.rev ? 1 : 0
+      if (aPinned !== bPinned) return bPinned - aPinned
+      const aTime = a.confirmed_at ?? a.updated_at
+      const bTime = b.confirmed_at ?? b.updated_at
+      if (aTime !== bTime) return aTime > bTime ? -1 : 1
+      return a.id.localeCompare(b.id)
+    })
+
+  return confirmed.map((record) => {
+    const isPinned = pinned !== null && pinned.id === record.id && pinned.rev === record.rev
+    const canPin =
+      partitionKey.space === 'project' &&
+      record.kind !== 'preference' &&
+      record.conclusion_category !== 'preference' &&
+      record.kind !== 'working_plan'
+    const lowerRevs = (revsById.get(record.id) ?? []).filter((rev) => rev < record.rev)
+    const priorRev = lowerRevs.length > 0 ? Math.max(...lowerRevs) : null
+    const affectedPlanCount = activeWorkingPlans.filter((wp) =>
+      (wp.based_on ?? []).some((dep) => dep.id === record.id && dep.rev === record.rev),
+    ).length
+    const competingPendingCount = pendingProposals.filter(
+      (p) =>
+        p.target_record_id === record.id ||
+        (record.conclusion_key !== undefined && p.conclusion_key === record.conclusion_key),
+    ).length
+    return {
+      record,
+      partition_key: partitionKey,
+      partition_rev: state.partition_rev,
+      is_pinned: isPinned,
+      can_pin: canPin,
+      prior_rev: priorRev,
+      affected_plan_count: affectedPlanCount,
+      competing_pending_count: competingPendingCount,
     }
   })
 }
@@ -535,6 +807,10 @@ export async function createCoreHttpServer(
   if (safeEqualStrings(apiToken, webCsrfToken)) {
     throw new Error('apiToken and webCsrfToken must be distinct secrets')
   }
+  const localReviewer = assertValidPartitionId(
+    (options.localReviewer ?? 'owner').trim(),
+    'actor_id',
+  )
 
   const nowFn = options.now ?? (() => new Date().toISOString())
   const requestedPort = options.port ?? 0
@@ -542,6 +818,32 @@ export async function createCoreHttpServer(
   let boundPort = 0
   let started = false
   let closed = false
+  let registryGeneration = 1
+
+  // One bounded cursor store per daemon when v0.1.5 read core provides `createReadCursors`.
+  const readCursors: ReadCursorStore | undefined = providers.createReadCursors
+    ? providers.createReadCursors()
+    : undefined
+
+  // In-memory impact preview table bound to reviewer + partition + target + intent + fingerprint.
+  // Cleared automatically on server restart/close so stale previews require re-running /impact.
+  const impactPreviews = new Map<string, StoredImpactPreview>()
+
+  const storeImpactPreview = (entry: StoredImpactPreview): void => {
+    if (impactPreviews.size >= MAX_IMPACT_PREVIEWS) {
+      const oldestKey = impactPreviews.keys().next().value
+      if (oldestKey !== undefined) impactPreviews.delete(oldestKey)
+    }
+    impactPreviews.set(entry.impact_id, entry)
+  }
+
+  const computeRegistryRevisionToken = (registry: ProjectRegistry): string => {
+    const hash = createHash('sha256')
+      .update(JSON.stringify(registry))
+      .digest('hex')
+      .slice(0, 16)
+    return `${registryGeneration}:${hash}`
+  }
 
   const getBaseUrl = (): string => `http://${host}:${boundPort}`
 
@@ -559,7 +861,10 @@ export async function createCoreHttpServer(
       return { ok: false, message: 'Forbidden Host header' }
     }
     const originHeader = getHeaderSingle(req, 'origin')
-    if (!originHeader || originHeader.trim().toLowerCase() !== `http://${hostHeader!.trim().toLowerCase()}`) {
+    if (
+      !originHeader ||
+      originHeader.trim().toLowerCase() !== `http://${hostHeader!.trim().toLowerCase()}`
+    ) {
       return { ok: false, message: 'Missing or mismatched Origin header' }
     }
     const csrfHeader = getHeaderSingle(req, 'x-lethemnesis-token')
@@ -583,105 +888,272 @@ export async function createCoreHttpServer(
     return provided.length > 0 && safeEqualStrings(provided, apiToken)
   }
 
-  const isProjectRegisteredAndBound = async (projectId: string): Promise<boolean> => {
-    const registry = await store.loadRegistry()
-    if (!Object.hasOwn(registry.projects, projectId)) return false
-    const entry = registry.projects[projectId]
-    return entry !== undefined && entry.paths.length > 0
-  }
-
-  const buildReadContext = async (
+  const withReadSnapshotContext = async <T>(
     binding: BindingContext,
     rawTarget: unknown,
-  ): Promise<ReadContext> => {
-    const globalState = await store.loadPartition({ space: 'global' })
-    let projectState: PartitionState | undefined
-    let projectRegistered: boolean | undefined
-    let personalState: PartitionState | undefined
+    fn: (ctx: SnapshotReadContext) => T,
+  ): Promise<T> => {
+    const keys: PartitionKey[] = [{ space: 'global' }]
+    let targetProjectId: string | undefined
+    let targetPersonalActorId: string | undefined
 
     if (isPlainObject(rawTarget) && rawTarget['space'] === 'project') {
       const rawPid = rawTarget['project_id']
       if (typeof rawPid === 'string' && rawPid.trim().length > 0) {
-        const trimmedPid = rawPid.trim()
         try {
-          assertValidPartitionId(trimmedPid, 'project_id')
-          projectRegistered = await isProjectRegisteredAndBound(trimmedPid)
-          if (projectRegistered) {
-            projectState = await store.loadPartition({
-              space: 'project',
-              project_id: trimmedPid,
-            })
-          }
+          targetProjectId = assertValidPartitionId(rawPid.trim(), 'project_id')
+          keys.push({ space: 'project', project_id: targetProjectId })
         } catch {
-          projectRegistered = false
+          targetProjectId = undefined
         }
       }
     }
 
     if (isPlainObject(rawTarget) && rawTarget['space'] === 'personal') {
       try {
-        const validActor = assertValidPartitionId(binding.actor_id, 'actor_id')
-        personalState = await store.loadPartition({
-          space: 'personal',
-          actor_id: validActor,
-        })
+        targetPersonalActorId = assertValidPartitionId(binding.actor_id, 'actor_id')
+        keys.push({ space: 'personal', actor_id: targetPersonalActorId })
       } catch {
-        personalState = undefined
+        targetPersonalActorId = undefined
       }
     }
 
-    return {
-      binding,
-      globalState,
-      ...(projectState !== undefined ? { projectState } : {}),
-      ...(personalState !== undefined ? { personalState } : {}),
-      ...(projectRegistered !== undefined ? { projectRegistered } : {}),
+    const snap = await store.openReadSnapshot(keys, { readAt: nowFn() })
+    try {
+      const globalState = snap.getPartition({ space: 'global' })!.state
+      let projectRegistered: boolean | undefined
+      let projectState: PartitionState | undefined
+
+      if (isPlainObject(rawTarget) && rawTarget['space'] === 'project') {
+        if (targetProjectId !== undefined && Object.hasOwn(snap.registry.projects, targetProjectId)) {
+          const regEntry = snap.registry.projects[targetProjectId]
+          projectRegistered = regEntry !== undefined && regEntry.paths.length > 0
+          if (projectRegistered) {
+            projectState = snap.getPartition({
+              space: 'project',
+              project_id: targetProjectId,
+            })?.state
+          }
+        } else {
+          projectRegistered = false
+        }
+      }
+
+      let personalState: PartitionState | undefined
+      if (targetPersonalActorId !== undefined) {
+        personalState = snap.getPartition({
+          space: 'personal',
+          actor_id: targetPersonalActorId,
+        })?.state
+      }
+
+      const ctx: SnapshotReadContext = {
+        binding,
+        globalState,
+        ...(projectState !== undefined ? { projectState } : {}),
+        ...(personalState !== undefined ? { personalState } : {}),
+        ...(projectRegistered !== undefined ? { projectRegistered } : {}),
+        readAt: snap.readAt,
+        registryRevision: computeRegistryRevisionToken(snap.registry),
+        ...(readCursors !== undefined ? { cursors: readCursors } : {}),
+      }
+
+      return fn(ctx)
+    } finally {
+      snap.release()
     }
   }
 
-  const computeReviewState = async (): Promise<ReviewStateSnapshot> => {
-    const registry = await store.loadRegistry()
-    const partitions = await store.listPartitions()
+  const executeBatchGetFallback = (
+    ctx: SnapshotReadContext,
+    target: Target,
+    refs: readonly RecordRef[],
+  ): unknown => {
+    const scopeCheck = validateTarget(target, ctx.binding, {
+      projectRegistered: ctx.projectRegistered,
+    })
+    if (!scopeCheck.ok) {
+      return 'error' in scopeCheck.result
+        ? scopeCheck.result
+        : { error: 'needs_input', message: scopeCheck.result.message }
+    }
+    const cleanRefs = refs.map((r) => ({ id: r.id.trim(), rev: r.rev }))
+    type FallbackRow =
+      | { readonly ref: RecordRef; readonly item: unknown }
+      | { readonly ref: RecordRef; readonly error: 'unavailable' }
+      | { readonly ref: RecordRef; readonly deferred: true }
 
-    const pending: ReviewPendingItem[] = []
-    const history: ReviewHistoryItem[] = []
-    const personalActors: string[] = []
-
-    for (const partKey of partitions) {
-      if (partKey.space === 'personal') {
-        personalActors.push(partKey.actor_id)
+    const resolvedRows: FallbackRow[] = cleanRefs.map((ref) => {
+      const single = providers.read.get(ctx, target, ref.id, ref.rev)
+      if ('item' in single) {
+        return { ref, item: single.item }
       }
-      const state = await store.loadPartition(partKey)
-      pending.push(...computePartitionPendingItems(partKey, state))
-      for (const prop of state.proposals) {
-        if (prop.status !== 'pending') {
-          history.push({ proposal: prop, partition_key: partKey })
+      if ('error' in single && single.error === 'unbound') {
+        return { ref, error: 'unavailable' }
+      }
+      return { ref, error: 'unavailable' }
+    })
+
+    // First verify target isn't unbound (e.g. unregistered project)
+    const firstCheck = providers.read.get(ctx, target, cleanRefs[0]!.id, cleanRefs[0]!.rev)
+    if ('error' in firstCheck && firstCheck.error === 'unbound') {
+      return firstCheck
+    }
+
+    const pack = (
+      items: readonly FallbackRow[],
+      remainingRefs: readonly RecordRef[],
+      singleOnlyRefs: readonly RecordRef[],
+    ) => ({
+      truncated: remainingRefs.length > 0,
+      stop_reason: remainingRefs.length > 0 ? ('byte_limit' as const) : ('exhausted' as const),
+      remaining_refs: remainingRefs,
+      single_only_refs: singleOnlyRefs,
+      items,
+    })
+
+    const placeholders: FallbackRow[] = cleanRefs.map((ref) => ({ ref, deferred: true }))
+    if (!fitsBatchGetBudget(pack(placeholders, cleanRefs, []))) {
+      return {
+        error: 'item_too_large',
+        message: 'Batch placeholder exceeds response budget; request single items instead',
+      }
+    }
+
+    const currentItems: FallbackRow[] = [...placeholders]
+    const remainingRefs: RecordRef[] = []
+    const singleOnlyRefs: RecordRef[] = []
+    let stopped = false
+
+    for (let i = 0; i < cleanRefs.length; i++) {
+      const ref = cleanRefs[i]!
+      if (stopped) {
+        remainingRefs.push(ref)
+        continue
+      }
+      const candidate = resolvedRows[i]!
+      const nextItems = [...currentItems]
+      nextItems[i] = candidate
+      const tailRefs = cleanRefs.slice(i + 1)
+      if (fitsBatchGetBudget(pack(nextItems, tailRefs, singleOnlyRefs))) {
+        currentItems[i] = candidate
+      } else {
+        stopped = true
+        remainingRefs.push(ref)
+        const soloPlaceholders = placeholders.map((p, idx) => (idx === i ? candidate : p))
+        if (!fitsBatchGetBudget(pack(soloPlaceholders, cleanRefs.filter((_, idx) => idx !== i), [ref]))) {
+          singleOnlyRefs.push(ref)
         }
       }
     }
 
-    history.sort((a, b) => {
-      const aTime = a.proposal.reviewed_at ?? a.proposal.updated_at
-      const bTime = b.proposal.reviewed_at ?? b.proposal.updated_at
-      if (aTime === bTime) return b.proposal.id.localeCompare(a.proposal.id)
-      return aTime > bTime ? -1 : 1
-    })
+    return pack(currentItems, remainingRefs, singleOnlyRefs)
+  }
 
-    personalActors.sort()
-    const projects = Object.values(registry.projects).sort((a, b) =>
-      a.project_id.localeCompare(b.project_id),
-    )
+  const computeReviewState = async (): Promise<ReviewStateSnapshot> => {
+    const existingPartitions = await store.listPartitions()
+    const preRegistry = await store.loadRegistry()
 
-    return {
-      schema_version: SCHEMA_VERSION,
-      projects,
-      pending,
-      history,
-      personal_actors: personalActors,
-      stats: {
-        pending_count: pending.length,
-        history_count: history.length,
-      },
+    const keyMap = new Map<string, PartitionKey>()
+    const addKey = (k: PartitionKey) => {
+      keyMap.set(serializePartitionKey(k), k)
+    }
+    addKey({ space: 'global' })
+    for (const k of existingPartitions) addKey(k)
+    for (const pid of Object.keys(preRegistry.projects)) {
+      addKey({ space: 'project', project_id: pid })
+    }
+    const allKeys = Array.from(keyMap.values())
+
+    const snap = await store.openReadSnapshot(allKeys, { readAt: nowFn() })
+    try {
+      const pending: ReviewPendingItem[] = []
+      const history: ReviewHistoryItem[] = []
+      const confirmedRecords: ReviewConfirmedRecordItem[] = []
+      const partitionRevs: Record<string, number> = {}
+      const pinnedByPartition: Record<string, RecordRef | null> = {}
+      const pinHistoryByPartition: Record<string, readonly PinAuditEvent[]> = {}
+      const personalActors: string[] = []
+
+      for (const partKey of existingPartitions) {
+        if (partKey.space === 'personal') {
+          personalActors.push(partKey.actor_id)
+        }
+      }
+
+      for (const partKey of allKeys) {
+        const pkStr = serializePartitionKey(partKey)
+        const view = snap.getPartition(partKey)
+        if (!view) continue
+        const state = view.state
+        partitionRevs[pkStr] = state.partition_rev
+        if (partKey.space === 'project') {
+          pinnedByPartition[pkStr] =
+            state.pinned !== undefined && state.pinned !== null
+              ? { id: state.pinned.id, rev: state.pinned.rev }
+              : null
+          pinHistoryByPartition[pkStr] = state.pin_history ?? []
+        }
+
+        pending.push(...computePartitionPendingItems(partKey, state))
+        confirmedRecords.push(...computePartitionConfirmedItems(partKey, state))
+
+        const reopenedMap = new Map<string, string>()
+        for (const p of state.proposals) {
+          if (p.reopened_from !== undefined) {
+            reopenedMap.set(p.reopened_from.proposal_id, p.id)
+          }
+        }
+
+        for (const prop of state.proposals) {
+          if (prop.status !== 'pending') {
+            const reopenedAsId = reopenedMap.get(prop.id) ?? null
+            const targetLatest =
+              prop.target_record_id !== undefined
+                ? findLatestRecord(state.records, prop.target_record_id)
+                : null
+            history.push({
+              proposal: prop,
+              partition_key: partKey,
+              partition_rev: state.partition_rev,
+              reopenable: prop.status === 'rejected' && reopenedAsId === null,
+              reopened_as_id: reopenedAsId,
+              expected_target_rev: targetLatest ? targetLatest.rev : null,
+            })
+          }
+        }
+      }
+
+      history.sort((a, b) => {
+        const aTime = a.proposal.reviewed_at ?? a.proposal.updated_at
+        const bTime = b.proposal.reviewed_at ?? b.proposal.updated_at
+        if (aTime === bTime) return b.proposal.id.localeCompare(a.proposal.id)
+        return aTime > bTime ? -1 : 1
+      })
+
+      personalActors.sort()
+      const projects = Object.values(snap.registry.projects).sort((a, b) =>
+        a.project_id.localeCompare(b.project_id),
+      )
+
+      return {
+        schema_version: SCHEMA_VERSION,
+        projects,
+        pending,
+        history,
+        confirmed_records: confirmedRecords,
+        partition_revs: partitionRevs,
+        pinned_by_partition: pinnedByPartition,
+        pin_history_by_partition: pinHistoryByPartition,
+        personal_actors: personalActors,
+        stats: {
+          pending_count: pending.length,
+          history_count: history.length,
+          confirmed_count: confirmedRecords.length,
+        },
+      }
+    } finally {
+      snap.release()
     }
   }
 
@@ -689,37 +1161,47 @@ export async function createCoreHttpServer(
     partitionKey: PartitionKey,
     updatedState: PartitionState,
   ): Promise<BriefResult | undefined> => {
-    const globalState =
-      partitionKey.space === 'global'
-        ? updatedState
-        : await store.loadPartition({ space: 'global' })
-    const binding: BindingContext = {
-      actor_id: partitionKey.space === 'personal' ? partitionKey.actor_id : 'owner-review',
-      host: 'web-review',
-      instance: instanceId,
-      producer: 'agent_direct',
-    }
-    const target: Target =
-      partitionKey.space === 'global'
-        ? { space: 'global' }
-        : partitionKey.space === 'project'
-          ? { space: 'project', project_id: partitionKey.project_id }
-          : { space: 'personal' }
+    const snap = await store.openReadSnapshot([{ space: 'global' }], { readAt: nowFn() })
+    try {
+      const globalState =
+        partitionKey.space === 'global'
+          ? updatedState
+          : snap.getPartition({ space: 'global' })!.state
+      const binding: BindingContext = {
+        actor_id: partitionKey.space === 'personal' ? partitionKey.actor_id : 'owner-review',
+        host: 'web-review',
+        instance: instanceId,
+        producer: 'agent_direct',
+        ...(partitionKey.space === 'project'
+          ? { bound_project_id: partitionKey.project_id }
+          : {}),
+      }
+      const target: Target =
+        partitionKey.space === 'global'
+          ? { space: 'global' }
+          : partitionKey.space === 'project'
+            ? { space: 'project', project_id: partitionKey.project_id }
+            : { space: 'personal' }
 
-    const ctx: ReadContext = {
-      binding,
-      globalState,
-      ...(partitionKey.space === 'project'
-        ? { projectState: updatedState, projectRegistered: true }
-        : {}),
-      ...(partitionKey.space === 'personal' ? { personalState: updatedState } : {}),
-    }
+      const ctx: SnapshotReadContext = {
+        binding,
+        globalState,
+        ...(partitionKey.space === 'project'
+          ? { projectState: updatedState, projectRegistered: true }
+          : {}),
+        ...(partitionKey.space === 'personal' ? { personalState: updatedState } : {}),
+        readAt: snap.readAt,
+        registryRevision: computeRegistryRevisionToken(snap.registry),
+      }
 
-    const res = providers.brief.brief(ctx, target)
-    if ('lines' in res) {
-      return res
+      const res = providers.brief.brief(ctx, target)
+      if ('lines' in res) {
+        return res
+      }
+      return undefined
+    } finally {
+      snap.release()
     }
-    return undefined
   }
 
   const server = http.createServer((req, res) => {
@@ -895,8 +1377,15 @@ export async function createCoreHttpServer(
           sendJson(res, 200, { error: 'needs_input', message: bindingCheck.result.message })
           return
         }
-        const ctx = await buildReadContext(bindingCheck.binding, body['target'])
-        const result = providers.brief.brief(ctx, body['target'] as Target)
+        const shape = validateMcpToolArgs('brief', extractMcpToolArgs(body))
+        if (!shape.ok) {
+          sendJson(res, 200, shape.response)
+          return
+        }
+        const binding = sanitizeServerBinding(bindingCheck.binding)
+        const result = await withReadSnapshotContext(binding, body['target'], (ctx) =>
+          providers.brief.brief(ctx, body['target'] as Target),
+        )
         sendJson(res, 200, result)
         return
       }
@@ -907,11 +1396,14 @@ export async function createCoreHttpServer(
           sendJson(res, 200, { error: 'needs_input', message: bindingCheck.result.message })
           return
         }
-        const ctx = await buildReadContext(bindingCheck.binding, body['target'])
-        const result = providers.read.search(
-          ctx,
-          body['target'] as Target,
-          body['query'] as SearchQuery,
+        const shape = validateMcpToolArgs('search', extractMcpToolArgs(body))
+        if (!shape.ok) {
+          sendJson(res, 200, shape.response)
+          return
+        }
+        const binding = sanitizeServerBinding(bindingCheck.binding)
+        const result = await withReadSnapshotContext(binding, body['target'], (ctx) =>
+          providers.read.search(ctx, body['target'] as Target, body['query'] as SearchQuery),
         )
         sendJson(res, 200, result)
         return
@@ -923,112 +1415,150 @@ export async function createCoreHttpServer(
           sendJson(res, 200, { error: 'needs_input', message: bindingCheck.result.message })
           return
         }
-        const ctx = await buildReadContext(bindingCheck.binding, body['target'])
-        const rawId = body['id']
-        const rawRev = body['rev']
-        const result = providers.read.get(
-          ctx,
-          body['target'] as Target,
-          typeof rawId === 'string' ? rawId : '',
-          typeof rawRev === 'number' ? rawRev : undefined,
-        )
+        const shape = validateMcpToolArgs('get', extractMcpToolArgs(body))
+        if (!shape.ok) {
+          sendJson(res, 200, shape.response)
+          return
+        }
+        const binding = sanitizeServerBinding(bindingCheck.binding)
+        const result = await withReadSnapshotContext(binding, body['target'], (ctx) => {
+          const target = body['target'] as Target
+          if (body['refs'] !== undefined) {
+            const refs = body['refs'] as readonly RecordRef[]
+            if (providers.createReadCursors !== undefined) {
+              return (
+                providers.read.get as unknown as (
+                  c: SnapshotReadContext,
+                  t: Target,
+                  batch: { readonly refs: readonly RecordRef[] },
+                ) => unknown
+              )(ctx, target, { refs })
+            }
+            return executeBatchGetFallback(ctx, target, refs)
+          }
+          const rawId = body['id']
+          const rawRev = body['rev']
+          return providers.read.get(
+            ctx,
+            target,
+            typeof rawId === 'string' ? rawId : '',
+            typeof rawRev === 'number' ? rawRev : undefined,
+          )
+        })
         sendJson(res, 200, result)
         return
       }
 
       if (pathname === '/api/v1/mcp/propose') {
-        const proposeResult = await store.runExclusive(async () => {
-          const bindingCheck = validateBinding(body['binding'])
-          if (!bindingCheck.ok) {
-            return bindingCheck.result
-          }
-          const binding = bindingCheck.binding
+        const bindingCheck = validateBinding(body['binding'])
+        if (!bindingCheck.ok) {
+          sendJson(res, 200, bindingCheck.result)
+          return
+        }
+        const shape = validateMcpToolArgs('propose', extractMcpToolArgs(body))
+        if (!shape.ok) {
+          sendJson(res, 200, shape.response)
+          return
+        }
+        const binding = sanitizeServerBinding(bindingCheck.binding)
+        const rawTarget = body['target'] as Target
 
-          let projectRegistered: boolean | undefined
-          if (isPlainObject(body['target']) && body['target']['space'] === 'project') {
-            const rawPid = body['target']['project_id']
-            if (typeof rawPid === 'string' && rawPid.trim().length > 0) {
+        let partitionKey: PartitionKey
+        if (rawTarget.space === 'global') {
+          partitionKey = { space: 'global' }
+        } else if (rawTarget.space === 'project') {
+          try {
+            partitionKey = {
+              space: 'project',
+              project_id: assertValidPartitionId(rawTarget.project_id.trim(), 'project_id'),
+            }
+          } catch {
+            sendJson(res, 200, {
+              error: 'unbound',
+              message: 'Target project_id is invalid or unregistered',
+            })
+            return
+          }
+        } else {
+          try {
+            partitionKey = {
+              space: 'personal',
+              actor_id: assertValidPartitionId(binding.actor_id, 'actor_id'),
+            }
+          } catch (err) {
+            sendJson(res, 200, {
+              status: 'needs_input',
+              reasons: [],
+              message: err instanceof Error ? err.message : String(err),
+            })
+            return
+          }
+        }
+
+        const needsPersonalPreload =
+          rawTarget.space !== 'personal' &&
+          isPlainObject(body['change']) &&
+          body['change']['excerpt_of'] !== undefined
+
+        const preloadPersonalActorId = needsPersonalPreload
+          ? (() => {
               try {
-                const validPid = assertValidPartitionId(rawPid.trim(), 'project_id')
-                projectRegistered = await isProjectRegisteredAndBound(validPid)
+                return assertValidPartitionId(binding.actor_id, 'actor_id')
               } catch {
-                projectRegistered = false
+                return undefined
+              }
+            })()
+          : undefined
+
+        const proposeResult = await store.transactPartition(
+          partitionKey,
+          (view, aux) => {
+            const projectRegistered =
+              partitionKey.space === 'project'
+                ? aux.isProjectRegistered(partitionKey.project_id)
+                : undefined
+
+            const targetCheck = validateTarget(rawTarget, binding, { projectRegistered })
+            if (!targetCheck.ok) {
+              return { commit: false, value: targetCheck.result }
+            }
+
+            let lookupPersonalRecord: PersonalRecordLookup | undefined
+            if (needsPersonalPreload && preloadPersonalActorId !== undefined) {
+              const personalView = aux.getPersonalView(preloadPersonalActorId)
+              if (personalView) {
+                lookupPersonalRecord = (ref, actorId) => {
+                  if (actorId !== binding.actor_id) return undefined
+                  const found = personalView.getRecord(ref.id, ref.rev)
+                  return found ? { record: found } : undefined
+                }
               }
             }
-          }
 
-          const targetCheck = validateTarget(body['target'], binding, { projectRegistered })
-          if (!targetCheck.ok) {
-            return targetCheck.result
-          }
-          const target = targetCheck.target
+            const transition = reducePropose(
+              view.state,
+              binding,
+              targetCheck.target,
+              body['change'] as ChangeInput,
+              typeof body['operation_id'] === 'string' ? body['operation_id'] : '',
+              {
+                now: nowFn(),
+                reviewBaseUrl: getBaseUrl(),
+                ...(lookupPersonalRecord !== undefined ? { lookupPersonalRecord } : {}),
+                ...(projectRegistered !== undefined ? { projectRegistered } : {}),
+              },
+            )
 
-          let partitionKey: PartitionKey
-          if (target.space === 'global') {
-            partitionKey = { space: 'global' }
-          } else if (target.space === 'project') {
-            partitionKey = { space: 'project', project_id: target.project_id }
-          } else {
-            try {
-              partitionKey = {
-                space: 'personal',
-                actor_id: assertValidPartitionId(binding.actor_id, 'actor_id'),
-              }
-            } catch (err) {
-              return {
-                status: 'needs_input' as const,
-                reasons: [],
-                message: err instanceof Error ? err.message : String(err),
-              }
-            }
-          }
-
-          const state = await store.loadPartition(partitionKey)
-
-          let lookupPersonalRecord: PersonalRecordLookup | undefined
-          if (
-            target.space !== 'personal' &&
-            isPlainObject(body['change']) &&
-            body['change']['excerpt_of'] !== undefined
-          ) {
-            try {
-              const validActor = assertValidPartitionId(binding.actor_id, 'actor_id')
-              const personalState = await store.loadPartition({
-                space: 'personal',
-                actor_id: validActor,
-              })
-              lookupPersonalRecord = (ref, actorId) => {
-                if (actorId !== binding.actor_id) return undefined
-                const found = personalState.records.find(
-                  (r) => r.id === ref.id && r.rev === ref.rev,
-                )
-                return found ? { record: found } : undefined
-              }
-            } catch {
-              lookupPersonalRecord = undefined
-            }
-          }
-
-          const transition = reducePropose(
-            state,
-            binding,
-            target,
-            body['change'] as ChangeInput,
-            typeof body['operation_id'] === 'string' ? body['operation_id'] : '',
-            {
-              now: nowFn(),
-              reviewBaseUrl: getBaseUrl(),
-              ...(lookupPersonalRecord !== undefined ? { lookupPersonalRecord } : {}),
-              ...(projectRegistered !== undefined ? { projectRegistered } : {}),
-            },
-          )
-
-          if (transition.mutated) {
-            await store.savePartition(partitionKey, transition.state)
-          }
-
-          return transition.result
-        })
+            return transition.mutated
+              ? {
+                  commit: true,
+                  mutation: { replaceState: transition.state },
+                  value: transition.result,
+                }
+              : { commit: false, value: transition.result }
+          },
+          preloadPersonalActorId !== undefined ? { preloadPersonalActorId } : undefined,
+        )
 
         sendJson(res, 200, proposeResult)
         return
@@ -1039,6 +1569,11 @@ export async function createCoreHttpServer(
     if (
       pathname === '/api/review/decide' ||
       pathname === '/api/review/batch' ||
+      pathname === '/api/review/impact' ||
+      pathname === '/api/review/reopen' ||
+      pathname === '/api/review/correct' ||
+      pathname === '/api/review/withdraw' ||
+      pathname === '/api/review/pin' ||
       pathname === '/api/review/export' ||
       pathname === '/api/review/restore' ||
       pathname === '/api/review/projects'
@@ -1077,6 +1612,557 @@ export async function createCoreHttpServer(
       }
       const body = parsedBody.data
 
+      // --- 1. POST /api/review/impact (D2 §5.2 read-only impact preview) ---
+      if (pathname === '/api/review/impact') {
+        if (
+          !hasExactOwnKeys(body, ['partition_key', 'expected_partition_rev', 'id', 'rev', 'intent'])
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message:
+              'Impact requires exact fields: partition_key, expected_partition_rev, id, rev, intent',
+          })
+          return
+        }
+        const parsedKey = parsePartitionKey(body['partition_key'], { strict: true })
+        if (!parsedKey.ok) {
+          sendJson(res, 400, { ok: false, error: 'invalid_request', message: parsedKey.message })
+          return
+        }
+        const expectedPartitionRev = body['expected_partition_rev']
+        const targetId = body['id']
+        const targetRev = body['rev']
+        const intent = body['intent']
+        if (
+          !isPositiveSafeInt(expectedPartitionRev) ||
+          !isNonEmptyString(targetId) ||
+          !isPositiveSafeInt(targetRev) ||
+          (intent !== 'correct' && intent !== 'withdraw')
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Invalid expected_partition_rev, id, rev, or intent ("correct" | "withdraw")',
+          })
+          return
+        }
+
+        const snap = await store.openReadSnapshot([parsedKey.key], { readAt: nowFn() })
+        let impactRes: ReturnType<typeof computeOwnerImpact>
+        try {
+          const view = snap.getPartition(parsedKey.key)!
+          impactRes = computeOwnerImpact(view.state, {
+            reviewer: localReviewer,
+            expected_partition_rev: expectedPartitionRev,
+            id: targetId.trim(),
+            rev: targetRev,
+            intent,
+          })
+        } finally {
+          snap.release()
+        }
+
+        if (!impactRes.ok) {
+          sendGovernanceError(res, impactRes)
+          return
+        }
+
+        const impactId = `imp_${randomBytes(16).toString('hex')}`
+        storeImpactPreview({
+          impact_id: impactId,
+          reviewer: localReviewer,
+          partitionIdKey: serializePartitionKey(parsedKey.key),
+          id: impactRes.preview.target.id,
+          rev: impactRes.preview.target.rev,
+          intent,
+          impact_fingerprint: impactRes.preview.impact_fingerprint,
+          partition_rev: impactRes.preview.partition_rev,
+        })
+
+        sendJson(res, 200, {
+          ok: true,
+          impact_id: impactId,
+          partition_rev: impactRes.preview.partition_rev,
+          intent: impactRes.preview.intent,
+          target: impactRes.preview.target,
+          affected_plans: impactRes.preview.affected_plans,
+          competing_pending_proposals: impactRes.preview.competing_pending_proposals,
+          pin_will_clear: impactRes.preview.pin_will_clear,
+          prior_rev_will_not_reactivate: impactRes.preview.prior_rev_will_not_reactivate,
+          prior_rev: impactRes.preview.prior_rev,
+        })
+        return
+      }
+
+      // --- 2. POST /api/review/reopen (D2 §5.2 reopen rejected proposal) ---
+      if (pathname === '/api/review/reopen') {
+        if (
+          !hasExactOwnKeys(body, [
+            'partition_key',
+            'expected_partition_rev',
+            'owner_operation_id',
+            'proposal_id',
+            'expected_candidate_rev',
+            'expected_target_rev',
+            'reason',
+          ])
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message:
+              'Reopen requires exact fields: partition_key, expected_partition_rev, owner_operation_id, proposal_id, expected_candidate_rev, expected_target_rev, reason',
+          })
+          return
+        }
+        const parsedKey = parsePartitionKey(body['partition_key'], { strict: true })
+        if (!parsedKey.ok) {
+          sendJson(res, 400, { ok: false, error: 'invalid_request', message: parsedKey.message })
+          return
+        }
+        const expectedPartitionRev = body['expected_partition_rev']
+        const ownerOperationId = body['owner_operation_id']
+        const proposalId = body['proposal_id']
+        const expectedCandidateRev = body['expected_candidate_rev']
+        const rawExpectedTargetRev = body['expected_target_rev']
+        const reason = body['reason']
+        const validTargetRev =
+          rawExpectedTargetRev === null || isPositiveSafeInt(rawExpectedTargetRev)
+        if (
+          !isPositiveSafeInt(expectedPartitionRev) ||
+          !isNonEmptyString(ownerOperationId) ||
+          !isNonEmptyString(proposalId) ||
+          !isPositiveSafeInt(expectedCandidateRev) ||
+          !validTargetRev ||
+          !isNonEmptyString(reason)
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Invalid reopen request field types or empty strings',
+          })
+          return
+        }
+
+        const response = await store.transactPartition(parsedKey.key, (view) => {
+          const tr = applyOwnerReopen(
+            view.state,
+            {
+              reviewer: localReviewer,
+              owner_operation_id: ownerOperationId.trim(),
+              expected_partition_rev: expectedPartitionRev,
+              proposal_id: proposalId.trim(),
+              expected_candidate_rev: expectedCandidateRev,
+              expected_target_rev: rawExpectedTargetRev as number | null,
+              reason: reason.trim(),
+            },
+            nowFn(),
+          )
+          return tr.mutated
+            ? { commit: true, mutation: { replaceState: tr.state }, value: tr.response }
+            : { commit: false, value: tr.response }
+        })
+
+        if (!response.ok) {
+          sendGovernanceError(res, response)
+          return
+        }
+        sendJson(res, 200, response)
+        return
+      }
+
+      // --- 3. POST /api/review/correct (D2 §5.2 owner controlled correction) ---
+      if (pathname === '/api/review/correct') {
+        if (
+          !hasExactOwnKeys(body, [
+            'partition_key',
+            'expected_partition_rev',
+            'owner_operation_id',
+            'id',
+            'expected_target_rev',
+            'impact_id',
+            'reason',
+            'patch',
+          ])
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message:
+              'Correct requires exact fields: partition_key, expected_partition_rev, owner_operation_id, id, expected_target_rev, impact_id, reason, patch',
+          })
+          return
+        }
+        const parsedKey = parsePartitionKey(body['partition_key'], { strict: true })
+        if (!parsedKey.ok) {
+          sendJson(res, 400, { ok: false, error: 'invalid_request', message: parsedKey.message })
+          return
+        }
+        const expectedPartitionRev = body['expected_partition_rev']
+        const ownerOperationId = body['owner_operation_id']
+        const targetId = body['id']
+        const expectedTargetRev = body['expected_target_rev']
+        const impactId = body['impact_id']
+        const reason = body['reason']
+        const patchRaw = body['patch']
+
+        if (
+          !isPositiveSafeInt(expectedPartitionRev) ||
+          !isNonEmptyString(ownerOperationId) ||
+          !isNonEmptyString(targetId) ||
+          !isPositiveSafeInt(expectedTargetRev) ||
+          !isNonEmptyString(impactId) ||
+          !isNonEmptyString(reason) ||
+          !isPlainObject(patchRaw) ||
+          !hasExactOwnKeys(patchRaw, ['text', 'basis', 'root_source_ids']) ||
+          !isNonEmptyString(patchRaw['text']) ||
+          !isNonEmptyString(patchRaw['basis']) ||
+          !Array.isArray(patchRaw['root_source_ids']) ||
+          patchRaw['root_source_ids'].length === 0 ||
+          !patchRaw['root_source_ids'].every((r) => isNonEmptyString(r))
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Invalid correct request or patch shape',
+          })
+          return
+        }
+        const patchRoots = (patchRaw['root_source_ids'] as string[]).map((r) => r.trim())
+        if (new Set(patchRoots).size !== patchRoots.length) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'patch.root_source_ids must contain unique strings',
+          })
+          return
+        }
+
+        const partitionIdKey = serializePartitionKey(parsedKey.key)
+        const trimmedTargetId = targetId.trim()
+        const storedImpact = impactPreviews.get(impactId.trim())
+        const impactValid =
+          storedImpact !== undefined &&
+          storedImpact.reviewer === localReviewer &&
+          storedImpact.partitionIdKey === partitionIdKey &&
+          storedImpact.id === trimmedTargetId &&
+          storedImpact.rev === expectedTargetRev &&
+          storedImpact.intent === 'correct'
+
+        const response = await store.transactPartition<OwnerGovernanceResult>(
+          parsedKey.key,
+          (view) => {
+            if (!impactValid) {
+              const liveImpact = computeOwnerImpact(view.state, {
+                reviewer: localReviewer,
+                expected_partition_rev: view.partition_rev,
+                id: trimmedTargetId,
+                rev: expectedTargetRev,
+                intent: 'correct',
+              })
+              return {
+                commit: false,
+                value: {
+                  ok: false,
+                  outcome: 'conflict',
+                  conflict_code: 'stale_impact_preview',
+                  current_partition_rev: view.partition_rev,
+                  ...(liveImpact.ok ? { affected_plans: liveImpact.preview.affected_plans } : {}),
+                  message:
+                    'Impact preview is missing, expired, or does not match target/intent; run /api/review/impact again',
+                },
+              }
+            }
+            const tr = applyOwnerCorrect(
+              view.state,
+              {
+                reviewer: localReviewer,
+                owner_operation_id: ownerOperationId.trim(),
+                expected_partition_rev: expectedPartitionRev,
+                id: trimmedTargetId,
+                expected_target_rev: expectedTargetRev,
+                expected_impact_fingerprint: storedImpact.impact_fingerprint,
+                reason: reason.trim(),
+                patch: {
+                  text: (patchRaw['text'] as string).trim(),
+                  basis: (patchRaw['basis'] as string).trim(),
+                  root_source_ids: patchRoots,
+                },
+              },
+              nowFn(),
+            )
+            return tr.mutated
+              ? { commit: true, mutation: { replaceState: tr.state }, value: tr.response }
+              : { commit: false, value: tr.response }
+          },
+        )
+
+        if (!response.ok) {
+          sendGovernanceError(res, response)
+          return
+        }
+        sendJson(res, 200, response)
+        return
+      }
+
+      // --- 4. POST /api/review/withdraw (D2 §5.2 Scheme A atomic owner withdrawal) ---
+      if (pathname === '/api/review/withdraw') {
+        if (
+          !hasExactOwnKeys(body, [
+            'partition_key',
+            'expected_partition_rev',
+            'owner_operation_id',
+            'id',
+            'expected_target_rev',
+            'impact_id',
+            'reason',
+          ])
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message:
+              'Withdraw requires exact fields: partition_key, expected_partition_rev, owner_operation_id, id, expected_target_rev, impact_id, reason',
+          })
+          return
+        }
+        const parsedKey = parsePartitionKey(body['partition_key'], { strict: true })
+        if (!parsedKey.ok) {
+          sendJson(res, 400, { ok: false, error: 'invalid_request', message: parsedKey.message })
+          return
+        }
+        const expectedPartitionRev = body['expected_partition_rev']
+        const ownerOperationId = body['owner_operation_id']
+        const targetId = body['id']
+        const expectedTargetRev = body['expected_target_rev']
+        const impactId = body['impact_id']
+        const reason = body['reason']
+        if (
+          !isPositiveSafeInt(expectedPartitionRev) ||
+          !isNonEmptyString(ownerOperationId) ||
+          !isNonEmptyString(targetId) ||
+          !isPositiveSafeInt(expectedTargetRev) ||
+          !isNonEmptyString(impactId) ||
+          !isNonEmptyString(reason)
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Invalid withdraw request field types or empty strings',
+          })
+          return
+        }
+
+        const partitionIdKey = serializePartitionKey(parsedKey.key)
+        const trimmedTargetId = targetId.trim()
+        const storedImpact = impactPreviews.get(impactId.trim())
+        const impactValid =
+          storedImpact !== undefined &&
+          storedImpact.reviewer === localReviewer &&
+          storedImpact.partitionIdKey === partitionIdKey &&
+          storedImpact.id === trimmedTargetId &&
+          storedImpact.rev === expectedTargetRev &&
+          storedImpact.intent === 'withdraw'
+
+        const txOut = await store.transactPartition<{
+          readonly response: OwnerGovernanceResult
+          readonly nextState?: PartitionState
+        }>(parsedKey.key, (view) => {
+          if (!impactValid) {
+            const liveImpact = computeOwnerImpact(view.state, {
+              reviewer: localReviewer,
+              expected_partition_rev: view.partition_rev,
+              id: trimmedTargetId,
+              rev: expectedTargetRev,
+              intent: 'withdraw',
+            })
+            return {
+              commit: false,
+              value: {
+                response: {
+                  ok: false,
+                  outcome: 'conflict',
+                  conflict_code: 'stale_impact_preview',
+                  current_partition_rev: view.partition_rev,
+                  ...(liveImpact.ok ? { affected_plans: liveImpact.preview.affected_plans } : {}),
+                  message:
+                    'Impact preview is missing, expired, or does not match target/intent; run /api/review/impact again',
+                },
+              },
+            }
+          }
+          const tr = applyOwnerWithdraw(
+            view.state,
+            {
+              reviewer: localReviewer,
+              owner_operation_id: ownerOperationId.trim(),
+              expected_partition_rev: expectedPartitionRev,
+              id: trimmedTargetId,
+              expected_target_rev: expectedTargetRev,
+              expected_impact_fingerprint: storedImpact.impact_fingerprint,
+              reason: reason.trim(),
+            },
+            nowFn(),
+          )
+          return tr.mutated
+            ? {
+                commit: true,
+                mutation: { replaceState: tr.state },
+                value: { response: tr.response, nextState: tr.state },
+              }
+            : { commit: false, value: { response: tr.response, nextState: tr.state } }
+        })
+
+        if (!txOut.response.ok) {
+          sendGovernanceError(res, txOut.response)
+          return
+        }
+        const briefPreview = txOut.nextState
+          ? await computeBriefPreview(parsedKey.key, txOut.nextState)
+          : undefined
+        sendJson(res, 200, {
+          ...txOut.response,
+          ...(briefPreview !== undefined ? { brief_preview: briefPreview } : {}),
+        })
+        return
+      }
+
+      // --- 5. POST /api/review/pin (D2 §5.1, §5.2, L01 project pin/unpin) ---
+      if (pathname === '/api/review/pin') {
+        const action = body['action']
+        if (action !== 'pin' && action !== 'unpin') {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'pin route requires action="pin" or action="unpin"',
+          })
+          return
+        }
+        const expectedKeys =
+          action === 'pin'
+            ? [
+                'partition_key',
+                'expected_partition_rev',
+                'owner_operation_id',
+                'expected_pinned',
+                'action',
+                'id',
+                'rev',
+              ]
+            : [
+                'partition_key',
+                'expected_partition_rev',
+                'owner_operation_id',
+                'expected_pinned',
+                'action',
+              ]
+        if (!hasExactOwnKeys(body, expectedKeys)) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: `Invalid fields for action="${action}"; expected ${expectedKeys.join(', ')}`,
+          })
+          return
+        }
+
+        const parsedKey = parsePartitionKey(body['partition_key'], {
+          strict: true,
+          projectOnly: true,
+        })
+        if (!parsedKey.ok) {
+          sendJson(res, 400, { ok: false, error: 'invalid_request', message: parsedKey.message })
+          return
+        }
+        const expectedPartitionRev = body['expected_partition_rev']
+        const ownerOperationId = body['owner_operation_id']
+        if (!isPositiveSafeInt(expectedPartitionRev) || !isNonEmptyString(ownerOperationId)) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'expected_partition_rev (>=1) and non-empty owner_operation_id are required',
+          })
+          return
+        }
+
+        const rawExpectedPinned = body['expected_pinned']
+        let expectedPinned: RecordRef | null
+        if (rawExpectedPinned === null) {
+          if (action === 'unpin') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_request',
+              message: 'unpin requires explicit expected_pinned { id, rev } (cannot be null)',
+            })
+            return
+          }
+          expectedPinned = null
+        } else {
+          const parsedPinned = parseStrictRecordRef(rawExpectedPinned, 'expected_pinned')
+          if (!parsedPinned.ok) {
+            sendJson(res, 400, { ok: false, error: 'invalid_request', message: parsedPinned.message })
+            return
+          }
+          expectedPinned = parsedPinned.ref
+        }
+
+        let pinInput: OwnerPinInput
+        if (action === 'pin') {
+          if (!isNonEmptyString(body['id']) || !isPositiveSafeInt(body['rev'])) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_request',
+              message: 'pin requires non-empty id and positive integer rev',
+            })
+            return
+          }
+          pinInput = {
+            reviewer: localReviewer,
+            owner_operation_id: ownerOperationId.trim(),
+            expected_partition_rev: expectedPartitionRev,
+            expected_pinned: expectedPinned,
+            action: 'pin',
+            id: (body['id'] as string).trim(),
+            rev: body['rev'] as number,
+          }
+        } else {
+          pinInput = {
+            reviewer: localReviewer,
+            owner_operation_id: ownerOperationId.trim(),
+            expected_partition_rev: expectedPartitionRev,
+            expected_pinned: expectedPinned,
+            action: 'unpin',
+          }
+        }
+
+        const txOut = await store.transactPartition<{
+          readonly response: OwnerGovernanceResult
+          readonly nextState?: PartitionState
+        }>(parsedKey.key, (view) => {
+          const tr = applyOwnerPin(view.state, pinInput, nowFn())
+          return tr.mutated
+            ? {
+                commit: true,
+                mutation: { replaceState: tr.state },
+                value: { response: tr.response, nextState: tr.state },
+              }
+            : { commit: false, value: { response: tr.response, nextState: tr.state } }
+        })
+
+        if (!txOut.response.ok) {
+          sendGovernanceError(res, txOut.response)
+          return
+        }
+        const briefPreview = txOut.nextState
+          ? await computeBriefPreview(parsedKey.key, txOut.nextState)
+          : undefined
+        sendJson(res, 200, {
+          ...txOut.response,
+          ...(briefPreview !== undefined ? { brief_preview: briefPreview } : {}),
+        })
+        return
+      }
+
       if (pathname === '/api/review/decide') {
         const parsedItem = parseDecideItem(body)
         if (!parsedItem.ok) {
@@ -1088,23 +2174,29 @@ export async function createCoreHttpServer(
           return
         }
 
-        const outcome = await store.runExclusive(async () => {
-          const state = await store.loadPartition(parsedItem.item.partitionKey)
-          const transition = applyReviewDecision(state, parsedItem.item.input, nowFn())
-          if (transition.mutated) {
-            await store.savePartition(parsedItem.item.partitionKey, transition.state)
-          }
-          const briefPreview =
-            transition.result.outcome === 'approved'
-              ? await computeBriefPreview(parsedItem.item.partitionKey, transition.state)
-              : undefined
+        const outcome = await store.transactPartition(parsedItem.item.partitionKey, (view) => {
+          const transition = applyReviewDecision(view.state, parsedItem.item.input, nowFn())
           const enrichedResult = enrichReviewDecisionResult(
             transition.result,
             parsedItem.item.partitionKey,
             transition.state,
           )
-          return { result: enrichedResult, briefPreview }
+          return transition.mutated
+            ? {
+                commit: true,
+                mutation: { replaceState: transition.state },
+                value: { result: enrichedResult, state: transition.state },
+              }
+            : {
+                commit: false,
+                value: { result: enrichedResult, state: transition.state },
+              }
         })
+
+        const briefPreview =
+          outcome.result.outcome === 'approved'
+            ? await computeBriefPreview(parsedItem.item.partitionKey, outcome.state)
+            : undefined
 
         if (outcome.result.outcome === 'not_found') {
           sendJson(res, 404, { ok: false, result: outcome.result })
@@ -1116,8 +2208,9 @@ export async function createCoreHttpServer(
         }
         sendJson(res, 200, {
           ok: true,
+          partition_rev: outcome.state.partition_rev,
           result: outcome.result,
-          ...(outcome.briefPreview !== undefined ? { brief_preview: outcome.briefPreview } : {}),
+          ...(briefPreview !== undefined ? { brief_preview: briefPreview } : {}),
         })
         return
       }
@@ -1137,6 +2230,32 @@ export async function createCoreHttpServer(
           return
         }
 
+        let topOwnerOpId: string | undefined
+        if (body['owner_operation_id'] !== undefined) {
+          if (!isNonEmptyString(body['owner_operation_id'])) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_request',
+              message: 'owner_operation_id must be a non-empty string when provided',
+            })
+            return
+          }
+          topOwnerOpId = body['owner_operation_id'].trim()
+        }
+
+        let topExpectedPartitionRev: number | undefined
+        if (body['expected_partition_rev'] !== undefined) {
+          if (!isPositiveSafeInt(body['expected_partition_rev'])) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_request',
+              message: 'expected_partition_rev must be a positive integer when provided',
+            })
+            return
+          }
+          topExpectedPartitionRev = body['expected_partition_rev']
+        }
+
         const parsedItems: ParsedDecideItem[] = []
         for (let i = 0; i < rawItems.length; i++) {
           const parsed = parseDecideItem(rawItems[i])
@@ -1149,6 +2268,49 @@ export async function createCoreHttpServer(
             return
           }
           parsedItems.push(parsed.item)
+        }
+
+        const uniquePartitions = new Set(parsedItems.map((p) => p.partitionIdKey))
+        if (uniquePartitions.size === 1) {
+          const singleKey = parsedItems[0]!.partitionKey
+          const singleBatch = await store.transactPartition(singleKey, (view) => {
+            const transition = applyBatchReview(
+              view.state,
+              parsedItems.map((p) => p.input),
+              nowFn(),
+              {
+                ...(topOwnerOpId !== undefined ? { owner_operation_id: topOwnerOpId } : {}),
+                ...(topExpectedPartitionRev !== undefined
+                  ? { expected_partition_rev: topExpectedPartitionRev }
+                  : {}),
+                reviewer: parsedItems[0]!.input.reviewer,
+              },
+            )
+            const enriched = transition.result.results.map((r) =>
+              enrichReviewDecisionResult(r, singleKey, transition.state),
+            )
+            const payload = {
+              ok: transition.result.ok,
+              partition_rev: transition.state.partition_rev,
+              ...(transition.result.conflict_code !== undefined
+                ? { conflict_code: transition.result.conflict_code }
+                : {}),
+              ...(transition.result.message !== undefined
+                ? { message: transition.result.message }
+                : {}),
+              results: enriched,
+            }
+            const status = transition.result.ok ? (200 as const) : (409 as const)
+            return transition.mutated
+              ? {
+                  commit: true,
+                  mutation: { replaceState: transition.state },
+                  value: { status, payload },
+                }
+              : { commit: false, value: { status, payload } }
+          })
+          sendJson(res, singleBatch.status, singleBatch.payload)
+          return
         }
 
         const batchOutcome = await store.runExclusive(async () => {
@@ -1189,6 +2351,12 @@ export async function createCoreHttpServer(
               state,
               group.entries.map((e) => e.input),
               now,
+              topOwnerOpId !== undefined
+                ? {
+                    owner_operation_id: `${topOwnerOpId}:${partIdKey}`,
+                    reviewer: group.entries[0]!.input.reviewer,
+                  }
+                : undefined,
             )
             transitions.set(partIdKey, { key: group.key, state, entries: group.entries, transition })
             if (transition.result.conflict_code === 'mutually_exclusive_batch') {
@@ -1417,6 +2585,8 @@ export async function createCoreHttpServer(
                   now: nowFn(),
                 })
           })
+          registryGeneration += 1
+          readCursors?.clear()
           sendJson(res, 200, { ok: true, entry })
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
@@ -1461,6 +2631,8 @@ export async function createCoreHttpServer(
   const closeServer = async (): Promise<void> => {
     if (closed) return
     closed = true
+    readCursors?.clear()
+    impactPreviews.clear()
     if (!started) return
     started = false
     await new Promise<void>((resolve, reject) => {

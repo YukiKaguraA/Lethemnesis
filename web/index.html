@@ -13,11 +13,12 @@
       <div class="brand-group">
         <h1 class="brand-title">Lethemnesis · 本地审核台</h1>
         <span id="host-badge" class="badge badge-loopback">127.0.0.1 本地回环</span>
-        <span class="badge badge-schema">v0.1 · 纯文本安全渲染</span>
+        <span class="badge badge-schema">v0.1.5 · 纯文本安全渲染</span>
       </div>
       <div class="topbar-controls">
         <div class="stat-pills" aria-live="polite">
           <span class="stat-pill stat-pill-pending">待审 <strong id="stat-pending">0</strong></span>
+          <span class="stat-pill stat-pill-confirmed">已确认 <strong id="stat-confirmed">0</strong></span>
           <span class="stat-pill stat-pill-history">已处理 <strong id="stat-history">0</strong></span>
         </div>
         <label class="reviewer-field" for="reviewer-input">
@@ -30,6 +31,9 @@
     <nav class="nav-tabs" role="tablist" aria-label="审核导航">
       <button id="tab-btn-pending" type="button" role="tab" class="tab-btn is-active" data-tab="pending" aria-selected="true" aria-controls="panel-pending">
         待审队列 <span id="tab-count-pending" class="tab-count">0</span>
+      </button>
+      <button id="tab-btn-confirmed" type="button" role="tab" class="tab-btn" data-tab="confirmed" aria-selected="false" aria-controls="panel-confirmed">
+        已确认结论 <span id="tab-count-confirmed" class="tab-count">0</span>
       </button>
       <button id="tab-btn-history" type="button" role="tab" class="tab-btn" data-tab="history" aria-selected="false" aria-controls="panel-history">
         已处理历史 <span id="tab-count-history" class="tab-count">0</span>
@@ -67,6 +71,69 @@
 
     <section id="highlight-notice" class="highlight-notice" role="status" hidden></section>
 
+    <!-- Impact Preview & Owner Governance Panel (Correct / Withdraw) -->
+    <section id="governance-drawer" class="card governance-drawer" role="region" aria-label="影响预览与纠错确认" hidden>
+      <div class="governance-drawer-head">
+        <div class="proposal-head-left">
+          <span id="governance-mode-badge" class="badge badge-conflict">影响预览</span>
+          <h2 id="governance-title" class="section-title">影响预览</h2>
+        </div>
+        <button id="governance-close-btn" type="button" class="btn btn-ghost btn-sm">取消关闭</button>
+      </div>
+      <div id="governance-impact-summary" class="governance-impact-summary"></div>
+      <div id="governance-impact-warnings" class="governance-warnings"></div>
+      <div id="governance-affected-box" class="governance-detail-box" hidden>
+        <div class="detail-key">受影响的活跃工作方案（变更后将转为 needs_recheck）</div>
+        <ul id="governance-affected-list" class="governance-list"></ul>
+      </div>
+      <div id="governance-competing-box" class="governance-detail-box" hidden>
+        <div class="detail-key">同目标或同结论键下的未决待审提议</div>
+        <ul id="governance-competing-list" class="governance-list"></ul>
+      </div>
+
+      <form id="governance-form" class="form-stack">
+        <div id="governance-correct-fields" class="form-stack" hidden>
+          <p class="section-hint">
+            受控更正将生成 <code>owner_correct</code> 待审候选；审批通过前原确认记录继续生效，原作者、主题、条件与阶段不会被改写。
+          </p>
+          <div class="form-field">
+            <label class="control-label" for="governance-patch-text">更正后正文 (<code>patch.text</code>)</label>
+            <textarea id="governance-patch-text" class="code-textarea" rows="3"></textarea>
+          </div>
+          <div class="form-field">
+            <label class="control-label" for="governance-patch-basis">新增复核依据 (<code>patch.basis</code>)</label>
+            <input id="governance-patch-basis" type="text" class="text-input" placeholder="例如：主人复核报告 RPT-2">
+          </div>
+          <div class="form-field">
+            <label class="control-label" for="governance-patch-roots">新增根来源 ID（每行或逗号分隔，<code>patch.root_source_ids</code>）</label>
+            <input id="governance-patch-roots" type="text" class="text-input" placeholder="例如：RPT-2">
+          </div>
+        </div>
+
+        <div id="governance-withdraw-fields" class="form-stack" hidden>
+          <p class="section-hint">
+            方案 A 原子撤回：确认后将一次性写入已批准的 <code>owner_withdraw</code> 审计提议、停用目标记录并清除命中的置顶；历史旧版本绝不会自动复活。
+          </p>
+          <label class="checkbox-row" for="governance-withdraw-confirm">
+            <input id="governance-withdraw-confirm" type="checkbox">
+            <span>我已核对以上影响预览，确认执行不可自动复活旧版的原子撤回</span>
+          </label>
+        </div>
+
+        <div class="form-field">
+          <label class="control-label" for="governance-reason">操作原因（必填，<code>reason</code>）</label>
+          <input id="governance-reason" type="text" class="text-input" placeholder="说明本次更正或撤回的依据与原因" maxlength="300">
+        </div>
+
+        <div id="governance-error" class="inline-warning" role="alert" hidden></div>
+
+        <div class="form-actions">
+          <button id="governance-repreview-btn" type="button" class="btn btn-secondary">重新预览最新影响</button>
+          <button id="governance-submit-btn" type="submit" class="btn btn-primary">确认提交</button>
+        </div>
+      </form>
+    </section>
+
     <!-- Tab 1: Pending Inbox -->
     <section id="panel-pending" class="tab-panel" data-panel="pending" role="tabpanel" aria-labelledby="tab-btn-pending">
       <div class="toolbar card">
@@ -100,7 +167,26 @@
       <div id="pending-list" class="pending-list"></div>
     </section>
 
-    <!-- Tab 2: History -->
+    <!-- Tab 2: Confirmed Active Conclusions (Pin / Correct / Withdraw) -->
+    <section id="panel-confirmed" class="tab-panel" data-panel="confirmed" role="tabpanel" aria-labelledby="tab-btn-confirmed" hidden>
+      <div class="toolbar card">
+        <div class="toolbar-row">
+          <div class="filter-group">
+            <label class="control-label" for="confirmed-scope-filter">范围筛选</label>
+            <select id="confirmed-scope-filter" class="select-input">
+              <option value="all">全部范围</option>
+            </select>
+          </div>
+          <div class="filter-group filter-grow">
+            <label class="control-label" for="confirmed-search-input">按主题或内容过滤</label>
+            <input id="confirmed-search-input" type="search" class="text-input" placeholder="输入主题、记录 ID、依据或正文关键词…">
+          </div>
+        </div>
+      </div>
+      <div id="confirmed-list" class="confirmed-list"></div>
+    </section>
+
+    <!-- Tab 3: History -->
     <section id="panel-history" class="tab-panel" data-panel="history" role="tabpanel" aria-labelledby="tab-btn-history" hidden>
       <div class="toolbar card">
         <div class="toolbar-row">
@@ -123,7 +209,7 @@
       <div id="history-list" class="history-list"></div>
     </section>
 
-    <!-- Tab 3: Export & Restore -->
+    <!-- Tab 4: Export & Restore -->
     <section id="panel-transfer" class="tab-panel" data-panel="transfer" role="tabpanel" aria-labelledby="tab-btn-transfer" hidden>
       <div class="transfer-grid">
         <section class="card transfer-card">
@@ -227,7 +313,7 @@
   </main>
 
   <footer class="footer">
-    <span>Lethemnesis v0.1 · 本机只读打开，所有变更须经回环 POST + CSRF 令牌校验</span>
+    <span>Lethemnesis v0.1.5 · 本机只读打开，所有变更须经回环 POST + CSRF 令牌校验</span>
   </footer>
 
   <script src="/review.js" defer></script>
