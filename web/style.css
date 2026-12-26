@@ -192,6 +192,10 @@ code {
   color: var(--accent);
 }
 
+.stat-pill-confirmed strong {
+  color: var(--approve);
+}
+
 .reviewer-field {
   display: inline-flex;
   align-items: center;
@@ -1221,6 +1225,122 @@ code {
 
 .registry-paths-field {
   grid-column: 1 / -1;
+}
+
+/* v0.1.5 Confirmed Records, Pinning, Reopen & Impact Governance Drawer */
+.confirmed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.confirmed-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.confirmed-card.is-pinned {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--highlight-glow), var(--shadow-sm);
+}
+
+.badge-pinned {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.badge-owner-edit {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.badge-origin {
+  background-color: var(--surface-muted);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.governance-drawer {
+  padding: 16px 18px;
+  border: 2px solid var(--accent);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.governance-drawer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.governance-impact-summary {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.governance-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.governance-detail-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-subtle);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.governance-list {
+  margin: 0;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.governance-list li {
+  margin: 3px 0;
+  word-break: break-word;
+}
+
+.reopen-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.reopen-reason-input {
+  flex: 1 1 220px;
+}
+
+.confirmed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 @media (max-width: 680px) {

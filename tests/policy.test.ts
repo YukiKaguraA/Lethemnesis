@@ -1303,17 +1303,22 @@ test('v0.1.5 policy: pure arithmetic UTC calendar parser and H01 session write a
   assert.equal(selfClaimedMain.mutated, false)
   assert.ok('error' in selfClaimedMain.result && selfClaimedMain.result.error === 'unavailable')
 
-  // session_role='unknown' MUST fail working_plan even if main_session_verified=true were passed
-  const unknownRole = reducePropose(
-    projectState,
-    { ...ACTOR_A, session_role: 'unknown', main_session_verified: true },
-    PROJECT_TARGET,
-    validPlan,
-    'op-h01-unknown',
-    { now: NOW },
-  )
-  assert.equal(unknownRole.mutated, false)
-  assert.ok('error' in unknownRole.result && unknownRole.result.error === 'unavailable')
+  // session_role='unknown' or omitted session_role MUST fail working_plan even if main_session_verified=true were passed
+  for (const invalidMainBinding of [
+    { ...ACTOR_A, session_role: 'unknown' as const, main_session_verified: true },
+    { ...ACTOR_A, main_session_verified: true },
+  ]) {
+    const unknownRole = reducePropose(
+      projectState,
+      invalidMainBinding,
+      PROJECT_TARGET,
+      validPlan,
+      `op-h01-unknown-${String(invalidMainBinding.session_role)}`,
+      { now: NOW },
+    )
+    assert.equal(unknownRole.mutated, false)
+    assert.ok('error' in unknownRole.result && unknownRole.result.error === 'unavailable')
+  }
 
   // 3. Background, worker, and subagent roles MUST be blocked on ALL writes (project & personal) with zero receipts
   const blockedBindings: Array<{ label: string; binding: BindingContext }> = [

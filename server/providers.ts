@@ -65,10 +65,17 @@ import {
   writeJsonAtomic,
 } from '../core/store.ts'
 
+export interface ReadCursorStore {
+  resolve(handle: string): unknown
+  save(handle: string, entry: unknown): void
+  clear(): void
+}
+
 export interface ProviderOverrides {
   readonly readModule?: ReadModule
   readonly briefModule?: BriefModule
   readonly transferModule?: TransferModule
+  readonly createReadCursors?: () => ReadCursorStore
 }
 
 export interface ProvisionalFlags {
@@ -81,6 +88,7 @@ export interface ResolvedProviders {
   readonly read: ReadModule
   readonly brief: BriefModule
   readonly transfer: TransferModule
+  readonly createReadCursors?: () => ReadCursorStore
   readonly provisional: ProvisionalFlags
 }
 
@@ -1300,12 +1308,21 @@ async function tryLoadDynamicModule(relativePath: string): Promise<Record<string
   return undefined
 }
 
-function extractReadModule(mod: Record<string, unknown> | undefined): ReadModule | undefined {
+function extractReadModule(
+  mod: Record<string, unknown> | undefined,
+): { readonly read: ReadModule; readonly createReadCursors?: () => ReadCursorStore } | undefined {
   if (!mod) return undefined
   if (typeof mod['search'] === 'function' && typeof mod['get'] === 'function') {
+    const createCursors =
+      typeof mod['createReadCursors'] === 'function'
+        ? (mod['createReadCursors'] as () => ReadCursorStore)
+        : undefined
     return {
-      search: mod['search'] as ReadModule['search'],
-      get: mod['get'] as ReadModule['get'],
+      read: {
+        search: mod['search'] as ReadModule['search'],
+        get: mod['get'] as ReadModule['get'],
+      },
+      ...(createCursors !== undefined ? { createReadCursors: createCursors } : {}),
     }
   }
   const def = mod['default']
@@ -1316,9 +1333,16 @@ function extractReadModule(mod: Record<string, unknown> | undefined): ReadModule
     typeof (def as Record<string, unknown>)['get'] === 'function'
   ) {
     const obj = def as Record<string, unknown>
+    const createCursors =
+      typeof obj['createReadCursors'] === 'function'
+        ? (obj['createReadCursors'] as () => ReadCursorStore)
+        : undefined
     return {
-      search: obj['search'] as ReadModule['search'],
-      get: obj['get'] as ReadModule['get'],
+      read: {
+        search: obj['search'] as ReadModule['search'],
+        get: obj['get'] as ReadModule['get'],
+      },
+      ...(createCursors !== undefined ? { createReadCursors: createCursors } : {}),
     }
   }
   return undefined
@@ -1375,11 +1399,13 @@ function extractTransferModule(
 
 export async function loadProviders(overrides?: ProviderOverrides): Promise<ResolvedProviders> {
   let readModule = overrides?.readModule
+  let createReadCursors = overrides?.createReadCursors
   let readProvisional = false
   if (!readModule) {
     const dynamicRead = extractReadModule(await tryLoadDynamicModule('../core/read.ts'))
     if (dynamicRead) {
-      readModule = dynamicRead
+      readModule = dynamicRead.read
+      createReadCursors = createReadCursors ?? dynamicRead.createReadCursors
     } else {
       readModule = provisionalReadModule
       readProvisional = true
@@ -1416,6 +1442,7 @@ export async function loadProviders(overrides?: ProviderOverrides): Promise<Reso
     read: readModule,
     brief: briefModule,
     transfer: transferModule,
+    ...(createReadCursors !== undefined ? { createReadCursors } : {}),
     provisional: {
       read: readProvisional,
       brief: briefProvisional,

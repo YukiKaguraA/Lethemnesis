@@ -1127,6 +1127,41 @@ test('D03: preflight rejects checksum/byte mismatch, duplicate JSON keys, extra/
         p.partition_rev = 3
       },
     },
+    {
+      label: 'tampered owner_action reopen result pointing to wrong proposal',
+      mutate: (_, p) => {
+        const oa = p.owner_actions[JSON.stringify(['synthetic-owner', 'ow-1'])]!
+        oa.result = { ...oa.result, proposal_id: 'P1' }
+      },
+    },
+    {
+      label: 'tampered owner_action pin result pointing to wrong record',
+      mutate: (_, p) => {
+        const oa = p.owner_actions[JSON.stringify(['synthetic-owner', 'ow-3'])]!
+        oa.result = { ...oa.result, pinned: { id: 'R2', rev: 2 } }
+      },
+    },
+    {
+      label: 'tampered owner_action withdraw result pointing to wrong record',
+      mutate: (_, p) => {
+        const oa = p.owner_actions[JSON.stringify(['synthetic-owner', 'ow-4'])]!
+        oa.result = { ...oa.result, record_id: 'R2', record_rev: 2 }
+      },
+    },
+    {
+      label: 'tampered owner_action approve result claiming rejected outcome',
+      mutate: (_, p) => {
+        const oa = p.owner_actions[JSON.stringify(['synthetic-owner', 'ow-2'])]!
+        oa.result = { ...oa.result, outcome: 'rejected' }
+      },
+    },
+    {
+      label: 'tampered owner_action result owner_action_id mismatch',
+      mutate: (_, p) => {
+        const oa = p.owner_actions[JSON.stringify(['synthetic-owner', 'ow-3'])]!
+        oa.result = { ...oa.result, owner_action_id: 'W999' }
+      },
+    },
   ]
 
   const cleanTarget = await files.mkdtemp(path.join(root, 'clean-target-'))

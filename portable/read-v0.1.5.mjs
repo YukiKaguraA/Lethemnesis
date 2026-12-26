@@ -1234,6 +1234,328 @@ function inspectPartition(state, space, owner, schemaVersion, evalMs, selection)
     }
   }
 
+  // Reconcile every owner_actions receipt and its stored result against historical facts (v0.1.5)
+  if (isV015) {
+    const pinEventsByActionId = new Map()
+    if (space === 'project') {
+      for (const ev of state.pin_history) {
+        const list = pinEventsByActionId.get(ev.owner_action_id)
+        if (list) list.push(ev)
+        else pinEventsByActionId.set(ev.owner_action_id, [ev])
+      }
+    }
+
+    const exactRef = (rawRef, id, rev) =>
+      obj(rawRef) && rawRef.id === id && rawRef.rev === rev
+
+    for (const oa of ownerActionsById.values()) {
+      const res = oa.result ?? {}
+      check(obj(res), 'owner-action-result')
+      if (Object.hasOwn(res, 'ok') && res.ok !== undefined) check(res.ok === true, 'owner-action-result')
+      if (Object.hasOwn(res, 'owner_action_id') && res.owner_action_id !== undefined) {
+        check(res.owner_action_id === oa.owner_action_id, 'owner-action-result')
+      }
+      if (Object.hasOwn(res, 'action') && res.action !== undefined) {
+        check(res.action === oa.action, 'owner-action-result')
+      }
+
+      const targetFromObj =
+        oa.target && typeof oa.target.id === 'string' && typeof oa.target.rev === 'number'
+          ? { id: oa.target.id, rev: oa.target.rev }
+          : undefined
+      if (oa.target_ref !== undefined && targetFromObj !== undefined) {
+        check(oa.target_ref.id === targetFromObj.id && oa.target_ref.rev === targetFromObj.rev, 'owner-action-target')
+      }
+      const oaTargetRef = oa.target_ref ?? targetFromObj
+      const pinEvs = pinEventsByActionId.get(oa.owner_action_id) ?? []
+
+      const resolvePid = () => {
+        if (res.proposal_id !== undefined) check(text(res.proposal_id), 'owner-action-result')
+        if (oa.proposal_id !== undefined && res.proposal_id !== undefined) {
+          check(oa.proposal_id === res.proposal_id, 'owner-action-result')
+        }
+        const pid = oa.proposal_id ?? res.proposal_id
+        check(text(pid), 'owner-action-result')
+        return pid
+      }
+
+      if (oa.action === 'approve') {
+        const pid = resolvePid()
+        const p = proposals.get(pid)
+        check(
+          p !== undefined &&
+            p.status === 'approved' &&
+            p.reviewer === oa.reviewer &&
+            p.origin !== 'owner_withdraw' &&
+            text(p.resulting_record_id) &&
+            positive(p.resulting_rev) &&
+            rows.has(`${p.resulting_record_id}@${String(p.resulting_rev)}`),
+          'owner-action-result',
+        )
+        if (oaTargetRef !== undefined) {
+          check(oaTargetRef.id === p.resulting_record_id && oaTargetRef.rev === p.resulting_rev, 'owner-action-target')
+        }
+        check(res.outcome === undefined || res.outcome === 'approved', 'owner-action-result')
+        check(res.status === undefined || res.status === 'approved', 'owner-action-result')
+        check(res.candidate_rev === undefined || res.candidate_rev === p.candidate_rev, 'owner-action-result')
+        check(res.record_id === undefined || res.record_id === p.resulting_record_id, 'owner-action-result')
+        check(res.record_rev === undefined || res.record_rev === p.resulting_rev, 'owner-action-result')
+        if (res.resulting_ref !== undefined) {
+          check(exactRef(res.resulting_ref, p.resulting_record_id, p.resulting_rev), 'owner-action-result')
+        }
+        for (const ev of pinEvs) {
+          const expectedEvAction =
+            p.change.action === 'withdraw' ? 'auto_unpin_on_withdraw' : 'auto_unpin_on_supersede'
+          check(
+            ev.action === expectedEvAction &&
+              p.target_record_id !== undefined &&
+              p.target_expected_rev !== undefined &&
+              ev.id === p.target_record_id &&
+              ev.rev === p.target_expected_rev,
+            'owner-action-pin-sync',
+          )
+        }
+      } else if (oa.action === 'reject') {
+        const pid = resolvePid()
+        const p = proposals.get(pid)
+        check(
+          p !== undefined &&
+            p.status === 'rejected' &&
+            p.reviewer === oa.reviewer &&
+            oaTargetRef === undefined &&
+            (res.outcome === undefined || res.outcome === 'rejected') &&
+            (res.status === undefined || res.status === 'rejected') &&
+            (res.candidate_rev === undefined || res.candidate_rev === p.candidate_rev) &&
+            res.record_id === undefined &&
+            res.record_rev === undefined &&
+            res.resulting_ref === undefined &&
+            pinEvs.length === 0,
+          'owner-action-result',
+        )
+      } else if (oa.action === 'defer') {
+        const pid = resolvePid()
+        check(
+          proposals.has(pid) &&
+            (res.outcome === undefined || res.outcome === 'deferred') &&
+            (res.status === undefined || res.status === 'deferred' || res.status === 'pending') &&
+            res.record_id === undefined &&
+            res.record_rev === undefined &&
+            pinEvs.length === 0,
+          'owner-action-result',
+        )
+      } else if (oa.action === 'reopen') {
+        const pid = resolvePid()
+        const p = proposals.get(pid)
+        check(
+          p !== undefined &&
+            p.origin === 'owner_reopen' &&
+            p.owner_action_id === oa.owner_action_id &&
+            p.owner_initiated_by === oa.reviewer &&
+            p.reopened_from !== undefined,
+          'owner-action-result',
+        )
+        if (oa.target && oa.target.proposal_id !== undefined) {
+          check(
+            oa.target.proposal_id === p.reopened_from.proposal_id &&
+              (oa.target.candidate_rev === undefined || oa.target.candidate_rev === p.reopened_from.candidate_rev),
+            'owner-action-target',
+          )
+        }
+        if (res.source_proposal_id !== undefined) {
+          check(res.source_proposal_id === p.reopened_from.proposal_id, 'owner-action-result')
+        }
+        if (res.reopened_from !== undefined) {
+          const okStr = typeof res.reopened_from === 'string' && res.reopened_from === p.reopened_from.proposal_id
+          const okObj =
+            obj(res.reopened_from) &&
+            res.reopened_from.proposal_id === p.reopened_from.proposal_id &&
+            res.reopened_from.candidate_rev === p.reopened_from.candidate_rev
+          check(okStr || okObj, 'owner-action-result')
+        }
+        check(
+          (res.candidate_rev === undefined || res.candidate_rev === 1) &&
+            (res.status === undefined || res.status === 'pending') &&
+            res.outcome === undefined &&
+            res.record_id === undefined &&
+            res.record_rev === undefined &&
+            pinEvs.length === 0,
+          'owner-action-result',
+        )
+      } else if (oa.action === 'correct') {
+        const pid = resolvePid()
+        const p = proposals.get(pid)
+        check(
+          p !== undefined &&
+            p.origin === 'owner_correct' &&
+            p.owner_action_id === oa.owner_action_id &&
+            p.owner_initiated_by === oa.reviewer &&
+            p.corrected_from !== undefined,
+          'owner-action-result',
+        )
+        if (oaTargetRef !== undefined) {
+          check(oaTargetRef.id === p.corrected_from.id && oaTargetRef.rev === p.corrected_from.rev, 'owner-action-target')
+        }
+        check(
+          (res.target_id === undefined || res.target_id === p.corrected_from.id) &&
+            (res.target_rev === undefined || res.target_rev === p.corrected_from.rev) &&
+            (res.candidate_rev === undefined || res.candidate_rev === 1) &&
+            (res.status === undefined || res.status === 'pending') &&
+            res.outcome === undefined &&
+            pinEvs.length === 0,
+          'owner-action-result',
+        )
+      } else if (oa.action === 'withdraw') {
+        const pid = resolvePid()
+        const p = proposals.get(pid)
+        check(
+          p !== undefined &&
+            p.origin === 'owner_withdraw' &&
+            p.status === 'approved' &&
+            p.owner_action_id === oa.owner_action_id &&
+            p.owner_initiated_by === oa.reviewer &&
+            p.reviewer === oa.reviewer &&
+            text(p.resulting_record_id) &&
+            positive(p.resulting_rev),
+          'owner-action-result',
+        )
+        const rec = rows.get(`${p.resulting_record_id}@${String(p.resulting_rev)}`)
+        check(rec !== undefined && rec.status === 'withdrawn' && rec.withdrawal_proposal_id === p.id, 'owner-action-result')
+        if (oaTargetRef !== undefined) {
+          check(oaTargetRef.id === rec.id && oaTargetRef.rev === rec.rev, 'owner-action-target')
+        }
+        check(
+          pinEvs.length <= 1 &&
+            (pinEvs.length === 0 ||
+              (pinEvs[0].action === 'auto_unpin_on_withdraw' && pinEvs[0].id === rec.id && pinEvs[0].rev === rec.rev)),
+          'owner-action-pin-sync',
+        )
+        check(
+          (res.proposal_status === undefined || res.proposal_status === 'approved') &&
+            (res.record_id === undefined || res.record_id === rec.id) &&
+            (res.record_rev === undefined || res.record_rev === rec.rev) &&
+            (res.record_status === undefined || res.record_status === 'withdrawn') &&
+            (res.status === undefined || res.status === 'withdrawn') &&
+            (res.pinned === undefined || res.pinned === null) &&
+            (res.pin_cleared === undefined || res.pin_cleared === (pinEvs.length === 1)),
+          'owner-action-result',
+        )
+      } else if (oa.action === 'pin') {
+        check(
+          space === 'project' &&
+            pinEvs.length === 1 &&
+            pinEvs[0].action === 'pin' &&
+            oa.proposal_id === undefined &&
+            res.proposal_id === undefined,
+          'owner-action-pin-sync',
+        )
+        const ev = pinEvs[0]
+        const rec = rows.get(refStr(ev))
+        check(
+          rec !== undefined &&
+            Boolean(rec.confirmed_at) &&
+            rec.kind !== 'preference' &&
+            rec.kind !== 'working_plan',
+          'owner-action-target',
+        )
+        if (oaTargetRef !== undefined) {
+          check(oaTargetRef.id === ev.id && oaTargetRef.rev === ev.rev, 'owner-action-target')
+        }
+        if (Object.hasOwn(res, 'pinned') && res.pinned !== undefined) {
+          check(exactRef(res.pinned, ev.id, ev.rev), 'owner-action-result')
+        }
+        if (res.target_ref !== undefined) {
+          check(exactRef(res.target_ref, ev.id, ev.rev), 'owner-action-result')
+        }
+        check(
+          (res.id === undefined || res.id === ev.id) &&
+            (res.rev === undefined || res.rev === ev.rev) &&
+            (res.record_id === undefined || res.record_id === ev.id) &&
+            (res.record_rev === undefined || res.record_rev === ev.rev),
+          'owner-action-result',
+        )
+      } else if (oa.action === 'unpin') {
+        check(
+          space === 'project' &&
+            pinEvs.length === 1 &&
+            pinEvs[0].action === 'unpin' &&
+            oa.proposal_id === undefined &&
+            res.proposal_id === undefined,
+          'owner-action-pin-sync',
+        )
+        const ev = pinEvs[0]
+        if (oaTargetRef !== undefined) {
+          check(oaTargetRef.id === ev.id && oaTargetRef.rev === ev.rev, 'owner-action-target')
+        }
+        if (res.unpinned_ref !== undefined) {
+          check(exactRef(res.unpinned_ref, ev.id, ev.rev), 'owner-action-result')
+        }
+        check(
+          (res.pinned === undefined || res.pinned === null) &&
+            (res.id === undefined || res.id === ev.id) &&
+            (res.rev === undefined || res.rev === ev.rev),
+          'owner-action-result',
+        )
+      } else if (oa.action === 'batch') {
+        check(oa.proposal_id === undefined, 'owner-action-result')
+        const expectedUnpins = new Set()
+        if (res.results !== undefined) {
+          check(Array.isArray(res.results) && res.results.length > 0, 'owner-action-result')
+          for (const item of res.results) {
+            check(obj(item) && text(item.proposal_id), 'owner-action-result')
+            const p = proposals.get(item.proposal_id)
+            check(p !== undefined, 'owner-action-result')
+            check(item.candidate_rev === undefined || item.candidate_rev === p.candidate_rev, 'owner-action-result')
+            if (item.outcome === 'approved') {
+              check(
+                item.ok !== false &&
+                  p.status === 'approved' &&
+                  p.reviewer === oa.reviewer &&
+                  p.origin !== 'owner_withdraw' &&
+                  text(p.resulting_record_id) &&
+                  positive(p.resulting_rev) &&
+                  item.record_id === p.resulting_record_id &&
+                  item.record_rev === p.resulting_rev,
+                'owner-action-result',
+              )
+              if (p.target_record_id !== undefined && p.target_expected_rev !== undefined) {
+                const evAct =
+                  p.change.action === 'withdraw' ? 'auto_unpin_on_withdraw' : 'auto_unpin_on_supersede'
+                expectedUnpins.add(`${evAct}:${p.target_record_id}@${String(p.target_expected_rev)}`)
+              }
+            } else if (item.outcome === 'rejected') {
+              check(
+                item.ok !== false &&
+                  p.status === 'rejected' &&
+                  p.reviewer === oa.reviewer &&
+                  item.record_id === undefined &&
+                  item.record_rev === undefined,
+                'owner-action-result',
+              )
+            } else if (item.outcome === 'deferred') {
+              check(item.record_id === undefined && item.record_rev === undefined, 'owner-action-result')
+            } else {
+              fail('owner-action-result')
+            }
+          }
+          for (const ev of pinEvs) {
+            check(
+              (ev.action === 'auto_unpin_on_supersede' || ev.action === 'auto_unpin_on_withdraw') &&
+                expectedUnpins.has(`${ev.action}:${ev.id}@${String(ev.rev)}`),
+              'owner-action-pin-sync',
+            )
+          }
+        } else {
+          for (const ev of pinEvs) {
+            check(
+              ev.action === 'auto_unpin_on_supersede' || ev.action === 'auto_unpin_on_withdraw',
+              'owner-action-pin-sync',
+            )
+          }
+        }
+      }
+    }
+  }
+
   if (selection && selection[0] === space && selection[1] === owner) {
     const r = rows.get(`${selection[2]}@${selection[3]}`)
     check(r !== undefined, 'record')
