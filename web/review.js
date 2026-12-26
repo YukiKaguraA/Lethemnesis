@@ -17,6 +17,33 @@
     mutually_exclusive_batch: '勾选了互斥的候选提议，无法批量同时通过，本次批量操作未写入任何变更。',
     record_already_withdrawn: '目标记录已被撤回，请先刷新页面查看最新状态。',
     formal_conclusion_exists: '同一结论键下已存在其他已确认正式结论，请先刷新并核对冲突项。',
+    reopen_already_pending: '该驳回提议已被重开且仍处于待审队列中，未重复创建候选，请刷新查看。',
+    stale_partition_rev: '当前分区版本已变化，请先刷新页面查看最新状态后再操作。',
+    stale_impact_preview: '影响预览已过期或受影响的活跃方案已发生变化，请重新获取最新影响预览。',
+    pin_conflict: '项目置顶槽位已在其他窗口发生变化，未静默覆盖，请先刷新查看当前置顶项。',
+    operation_payload_mismatch: '同一操作号被用于不同载荷，服务端已拒绝覆盖。',
+    working_plan_exists: '同键已存在工作方案链，请刷新核对末版引用。',
+    revision_mismatch: '目标版本号已变化，请先刷新核对最新版本。',
+  }
+
+  const ORIGIN_LABELS = {
+    agent_propose: 'Agent 提议',
+    owner_reopen: '主人重开 (owner_reopen)',
+    owner_correct: '主人更正 (owner_correct)',
+    owner_withdraw: '主人撤回 (owner_withdraw)',
+  }
+
+  let ownerOpSeq = 0
+
+  function generateOwnerOperationId(prefix) {
+    ownerOpSeq += 1
+    const suffix =
+      typeof window !== 'undefined' &&
+      window.crypto &&
+      typeof window.crypto.randomUUID === 'function'
+        ? window.crypto.randomUUID()
+        : String(Date.now()) + '-' + Math.random().toString(16).slice(2, 10) + '-' + String(ownerOpSeq)
+    return prefix + '-' + suffix
   }
 
   const appState = {
@@ -27,10 +54,14 @@
     highlightScrolled: false,
     selectedKeys: new Set(),
     cardNotes: new Map(),
+    reopenReasons: new Map(),
     pendingScopeFilter: 'all',
     pendingSearchQuery: '',
+    confirmedScopeFilter: 'all',
+    confirmedSearchQuery: '',
     historyStatusFilter: 'all',
     historyScopeFilter: 'all',
+    governance: null,
     lastBatchOutcome: null,
     lastExportBundle: null,
     lastExportObjectUrl: null,
@@ -40,16 +71,20 @@
   const els = {
     hostBadge: document.getElementById('host-badge'),
     statPending: document.getElementById('stat-pending'),
+    statConfirmed: document.getElementById('stat-confirmed'),
     statHistory: document.getElementById('stat-history'),
     reviewerInput: document.getElementById('reviewer-input'),
     refreshBtn: document.getElementById('refresh-btn'),
 
     tabBtnPending: document.getElementById('tab-btn-pending'),
+    tabBtnConfirmed: document.getElementById('tab-btn-confirmed'),
     tabBtnHistory: document.getElementById('tab-btn-history'),
     tabBtnTransfer: document.getElementById('tab-btn-transfer'),
     tabCountPending: document.getElementById('tab-count-pending'),
+    tabCountConfirmed: document.getElementById('tab-count-confirmed'),
     tabCountHistory: document.getElementById('tab-count-history'),
     panelPending: document.getElementById('panel-pending'),
+    panelConfirmed: document.getElementById('panel-confirmed'),
     panelHistory: document.getElementById('panel-history'),
     panelTransfer: document.getElementById('panel-transfer'),
 
@@ -65,6 +100,28 @@
     briefLines: document.getElementById('brief-lines'),
     briefDismissBtn: document.getElementById('brief-dismiss-btn'),
 
+    governanceDrawer: document.getElementById('governance-drawer'),
+    governanceModeBadge: document.getElementById('governance-mode-badge'),
+    governanceTitle: document.getElementById('governance-title'),
+    governanceCloseBtn: document.getElementById('governance-close-btn'),
+    governanceImpactSummary: document.getElementById('governance-impact-summary'),
+    governanceImpactWarnings: document.getElementById('governance-impact-warnings'),
+    governanceAffectedBox: document.getElementById('governance-affected-box'),
+    governanceAffectedList: document.getElementById('governance-affected-list'),
+    governanceCompetingBox: document.getElementById('governance-competing-box'),
+    governanceCompetingList: document.getElementById('governance-competing-list'),
+    governanceForm: document.getElementById('governance-form'),
+    governanceCorrectFields: document.getElementById('governance-correct-fields'),
+    governancePatchText: document.getElementById('governance-patch-text'),
+    governancePatchBasis: document.getElementById('governance-patch-basis'),
+    governancePatchRoots: document.getElementById('governance-patch-roots'),
+    governanceWithdrawFields: document.getElementById('governance-withdraw-fields'),
+    governanceWithdrawConfirm: document.getElementById('governance-withdraw-confirm'),
+    governanceReason: document.getElementById('governance-reason'),
+    governanceError: document.getElementById('governance-error'),
+    governanceRepreviewBtn: document.getElementById('governance-repreview-btn'),
+    governanceSubmitBtn: document.getElementById('governance-submit-btn'),
+
     pendingScopeFilter: document.getElementById('pending-scope-filter'),
     pendingSearchInput: document.getElementById('pending-search-input'),
     batchNoteInput: document.getElementById('batch-note-input'),
@@ -76,6 +133,10 @@
     batchResults: document.getElementById('batch-results'),
     highlightNotice: document.getElementById('highlight-notice'),
     pendingList: document.getElementById('pending-list'),
+
+    confirmedScopeFilter: document.getElementById('confirmed-scope-filter'),
+    confirmedSearchInput: document.getElementById('confirmed-search-input'),
+    confirmedList: document.getElementById('confirmed-list'),
 
     historyStatusFilter: document.getElementById('history-status-filter'),
     historyScopeFilter: document.getElementById('history-scope-filter'),
@@ -369,10 +430,12 @@
     appState.activeTab = tabName
     const tabButtons = [
       { name: 'pending', btn: els.tabBtnPending, panel: els.panelPending },
+      { name: 'confirmed', btn: els.tabBtnConfirmed, panel: els.panelConfirmed },
       { name: 'history', btn: els.tabBtnHistory, panel: els.panelHistory },
       { name: 'transfer', btn: els.tabBtnTransfer, panel: els.panelTransfer },
     ]
     for (const item of tabButtons) {
+      if (!item.btn || !item.panel) continue
       const active = item.name === tabName
       item.btn.classList.toggle('is-active', active)
       item.btn.setAttribute('aria-selected', active ? 'true' : 'false')
@@ -604,10 +667,15 @@
     const historyCount = data.stats && typeof data.stats.history_count === 'number'
       ? data.stats.history_count
       : (Array.isArray(data.history) ? data.history.length : 0)
+    const confirmedCount = data.stats && typeof data.stats.confirmed_count === 'number'
+      ? data.stats.confirmed_count
+      : (Array.isArray(data.confirmed_records) ? data.confirmed_records.length : 0)
 
     els.statPending.textContent = String(pendingCount)
+    if (els.statConfirmed) els.statConfirmed.textContent = String(confirmedCount)
     els.statHistory.textContent = String(historyCount)
     els.tabCountPending.textContent = String(pendingCount)
+    if (els.tabCountConfirmed) els.tabCountConfirmed.textContent = String(confirmedCount)
     els.tabCountHistory.textContent = String(historyCount)
 
     populateScopeFilters(data)
@@ -618,6 +686,7 @@
 
     renderHighlightNotice(data, resolved)
     renderPendingInbox(data, resolved)
+    renderConfirmedRecords(data)
     renderHistory(data, resolved)
     renderTransferControls(data)
     if (appState.lastBatchOutcome) {
@@ -643,6 +712,20 @@
     syncSelectOptions(els.pendingScopeFilter, pendingScopes, appState.pendingScopeFilter)
     if (els.pendingScopeFilter.value !== appState.pendingScopeFilter) {
       appState.pendingScopeFilter = els.pendingScopeFilter.value
+    }
+
+    if (els.confirmedScopeFilter) {
+      const confirmedScopes = new Map()
+      for (const item of data.confirmed_records || []) {
+        const id = partitionKeyId(item.partition_key)
+        if (!confirmedScopes.has(id)) {
+          confirmedScopes.set(id, formatScopeLabel(item.partition_key, projectsMap))
+        }
+      }
+      syncSelectOptions(els.confirmedScopeFilter, confirmedScopes, appState.confirmedScopeFilter)
+      if (els.confirmedScopeFilter.value !== appState.confirmedScopeFilter) {
+        appState.confirmedScopeFilter = els.confirmedScopeFilter.value
+      }
     }
 
     const historyScopes = new Map()
@@ -1075,6 +1158,12 @@
     headLeft.append(el('span', 'badge badge-id', p.id))
     headLeft.append(el('span', 'badge badge-rev', 'cand rev ' + p.candidate_rev))
     headLeft.append(el('span', 'badge', p.change.kind + ' / ' + p.change.stage))
+    if (p.origin && p.origin !== 'agent_propose') {
+      headLeft.append(el('span', 'badge badge-origin', ORIGIN_LABELS[p.origin] || p.origin))
+    }
+    if (p.owner_edit) {
+      headLeft.append(el('span', 'badge badge-owner-edit', '主人更正 (owner_edit)'))
+    }
     if (isWithdraw) {
       headLeft.append(el('span', 'badge badge-withdraw', '撤回提议 (withdraw)'))
     }
@@ -1168,6 +1257,19 @@
     proposedPanel.append(el('p', 'diff-text', p.change.text))
 
     const propMetaParts = ['性质/阶段: ' + p.change.kind + ' / ' + p.change.stage]
+    if (p.reopened_from) {
+      propMetaParts.push(
+        '重开来源: ' + p.reopened_from.proposal_id + ' @ cand rev ' + p.reopened_from.candidate_rev,
+      )
+    }
+    if (p.corrected_from) {
+      propMetaParts.push(
+        '更正/撤回基线: ' + p.corrected_from.id + ' @ rev ' + p.corrected_from.rev,
+      )
+    }
+    if (p.owner_reason) {
+      propMetaParts.push('主人发起原因: ' + p.owner_reason)
+    }
     if (p.change.action) {
       propMetaParts.push('操作动作: ' + p.change.action + '（撤回后当前结论为空，不会自动复活旧版本）')
     }
@@ -1353,9 +1455,13 @@
   function setBusy(busy) {
     appState.busy = busy
     els.refreshBtn.disabled = busy
+    if (els.governanceSubmitBtn) els.governanceSubmitBtn.disabled = busy
+    if (els.governanceRepreviewBtn) els.governanceRepreviewBtn.disabled = busy
     updateBatchToolbar()
     if (appState.data) {
       renderPendingInbox(appState.data)
+      renderConfirmedRecords(appState.data)
+      renderHistory(appState.data)
     }
     if (appState.lastBatchOutcome) {
       renderBatchResults()
@@ -1373,6 +1479,7 @@
       expected_candidate_rev: item.proposal.candidate_rev,
       expected_target_rev: getExpectedTargetRev(item),
       reviewer: getReviewerName(),
+      owner_operation_id: generateOwnerOperationId('decide-' + action),
       ...(note ? { note } : {}),
     }
 
@@ -1594,7 +1701,10 @@
     hideAlert()
     showBatchWarning('')
     try {
-      const { status, body } = await apiPost('/api/review/batch', { items })
+      const { status, body } = await apiPost('/api/review/batch', {
+        owner_operation_id: generateOwnerOperationId('batch-' + action),
+        items,
+      })
       if (status === 403) {
         showAlert(
           '批量操作被安全校验拦截（HTTP 403）',
@@ -1863,8 +1973,17 @@
       left.append(el('span', 'badge', formatScopeLabel(item.partition_key, projectsMap)))
       left.append(el('span', 'topic-code', p.change.topic))
       left.append(el('span', 'badge', p.change.kind + ' / ' + p.change.stage))
+      if (p.origin && p.origin !== 'agent_propose') {
+        left.append(el('span', 'badge badge-origin', ORIGIN_LABELS[p.origin] || p.origin))
+      }
+      if (p.owner_edit) {
+        left.append(el('span', 'badge badge-owner-edit', '主人更正 (owner_edit)'))
+      }
       if (p.change.action === 'withdraw') {
         left.append(el('span', 'badge badge-withdraw', 'withdraw'))
+      }
+      if (item.reopened_as_id) {
+        left.append(el('span', 'badge badge-id', '已重开为 ' + item.reopened_as_id))
       }
       if (isHighlighted) {
         left.append(el('span', 'badge badge-highlight', '当前链接定位'))
@@ -1891,6 +2010,19 @@
       if (p.review_note) {
         reviewLines.push('审核备注: ' + p.review_note)
       }
+      if (p.reopened_from) {
+        reviewLines.push(
+          '重开自: ' + p.reopened_from.proposal_id + ' @ cand rev ' + p.reopened_from.candidate_rev,
+        )
+      }
+      if (p.corrected_from) {
+        reviewLines.push(
+          '更正/撤回自: ' + p.corrected_from.id + ' @ rev ' + p.corrected_from.rev,
+        )
+      }
+      if (p.owner_reason) {
+        reviewLines.push('主人发起原因: ' + p.owner_reason)
+      }
       if (p.resulting_record_id) {
         reviewLines.push('结果记录: ' + p.resulting_record_id + ' @ rev ' + p.resulting_rev)
       }
@@ -1915,7 +2047,663 @@
       detailGrid.append(authorCol)
 
       card.append(detailGrid)
+
+      // v0.1.5 R01: Reopen control on terminal rejected proposals with no reopened successor
+      if (item.reopenable === true && p.status === 'rejected') {
+        const reopenBar = el('div', 'reopen-bar')
+        const reasonInput = document.createElement('input')
+        reasonInput.type = 'text'
+        reasonInput.className = 'text-input reopen-reason-input'
+        reasonInput.placeholder = '重开原因（必填，例如：误点驳回，需重新送审）'
+        reasonInput.maxLength = 300
+        reasonInput.value = appState.reopenReasons.get(itemKey) || ''
+        reasonInput.disabled = appState.busy
+        reasonInput.addEventListener('input', () => {
+          appState.reopenReasons.set(itemKey, reasonInput.value)
+        })
+        reopenBar.append(reasonInput)
+
+        const reopenBtn = el('button', 'btn btn-secondary btn-sm', '重新打开为待审 (Reopen)')
+        reopenBtn.type = 'button'
+        reopenBtn.dataset.action = 'reopen'
+        reopenBtn.dataset.proposalId = p.id
+        reopenBtn.disabled = appState.busy
+        reopenBtn.addEventListener('click', () => {
+          void submitReopenProposal(item)
+        })
+        reopenBar.append(reopenBtn)
+        card.append(reopenBar)
+      }
+
       els.historyList.append(card)
+    }
+  }
+
+  function getPartitionRev(data, pk, fallbackRev) {
+    if (typeof fallbackRev === 'number' && fallbackRev >= 1) return fallbackRev
+    const pkStr = partitionKeyId(pk)
+    if (data && data.partition_revs && typeof data.partition_revs[pkStr] === 'number') {
+      return data.partition_revs[pkStr]
+    }
+    return 1
+  }
+
+  function getCurrentProjectPinned(data, pk) {
+    const pkStr = partitionKeyId(pk)
+    if (data && data.pinned_by_partition && Object.prototype.hasOwnProperty.call(data.pinned_by_partition, pkStr)) {
+      const p = data.pinned_by_partition[pkStr]
+      return p && typeof p === 'object' ? { id: p.id, rev: p.rev } : null
+    }
+    return null
+  }
+
+  async function submitReopenProposal(item) {
+    if (appState.busy) return
+    const p = item.proposal
+    const itemKey = proposalItemKey(item)
+    const reason = (appState.reopenReasons.get(itemKey) || '').trim()
+    if (!reason) {
+      showAlert('需要填写重开原因', '重新打开已驳回提议 ' + p.id + ' 前，请先填写重开原因。', {
+        showRefresh: false,
+        danger: false,
+      })
+      return
+    }
+
+    const payload = {
+      partition_key: item.partition_key,
+      expected_partition_rev: getPartitionRev(appState.data, item.partition_key, item.partition_rev),
+      owner_operation_id: generateOwnerOperationId('reopen'),
+      proposal_id: p.id,
+      expected_candidate_rev: p.candidate_rev,
+      expected_target_rev:
+        typeof item.expected_target_rev === 'number' ? item.expected_target_rev : null,
+      reason,
+    }
+
+    setBusy(true)
+    hideAlert()
+    try {
+      const { status, ok, body } = await apiPost('/api/review/reopen', payload)
+      if (status === 409) {
+        const code = (body && body.conflict_code) || 'conflict'
+        const friendly = CONFLICT_LABELS[code] || (body && body.message) || '重开冲突，未修改任何状态。'
+        const extra = body && body.existing_id ? '（当前关联提议：' + body.existing_id + '）' : ''
+        showAlert('重开冲突（HTTP 409 · ' + code + '）', friendly + extra, {
+          showRefresh: true,
+          danger: false,
+        })
+        return
+      }
+      if (!ok || !body || !body.ok) {
+        showAlert(
+          '重开失败（HTTP ' + status + '）',
+          (body && body.message) || '未能重新打开该提议。',
+          { showRefresh: true, danger: true },
+        )
+        return
+      }
+
+      appState.reopenReasons.delete(itemKey)
+      const newPropId = (body.result && body.result.proposal_id) || '?'
+      showBriefResult(
+        '已将驳回提议 ' + p.id + ' 重新打开为新待审候选 ' + newPropId + '（原驳回记录保留，未自动批准）。',
+        null,
+      )
+      await loadReviewState({ clearAlert: true })
+      switchTab('pending')
+    } catch (err) {
+      showAlert('重开请求失败', err instanceof Error ? err.message : String(err), {
+        showRefresh: true,
+        danger: true,
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function matchesConfirmedFilter(item) {
+    if (appState.confirmedScopeFilter !== 'all') {
+      if (partitionKeyId(item.partition_key) !== appState.confirmedScopeFilter) {
+        return false
+      }
+    }
+    const q = appState.confirmedSearchQuery.trim().toLowerCase()
+    if (!q) return true
+    const r = item.record
+    const haystack = [
+      r.id,
+      r.topic,
+      r.text,
+      r.basis,
+      r.actor_id,
+      r.kind,
+      r.stage,
+      (r.root_source_ids || []).join(' '),
+    ]
+      .join(' ')
+      .toLowerCase()
+    return haystack.includes(q)
+  }
+
+  function renderConfirmedRecords(data) {
+    if (!els.confirmedList) return
+    const projectsMap = buildProjectsMap(data.projects)
+    const allConfirmed = Array.isArray(data.confirmed_records) ? data.confirmed_records : []
+    const visible = allConfirmed.filter(matchesConfirmedFilter)
+
+    els.confirmedList.replaceChildren()
+    if (allConfirmed.length === 0) {
+      const empty = el('div', 'empty-state')
+      empty.append(el('h3', 'empty-state-title', '当前没有已确认的生效正式结论'))
+      empty.append(el('p', 'empty-state-desc', '待审提议通过后，现行已确认结论将显示在此，支持置顶到 L0、影响预览后更正或方案 A 撤回。'))
+      els.confirmedList.append(empty)
+      return
+    }
+
+    if (visible.length === 0) {
+      const empty = el('div', 'empty-state')
+      empty.append(el('h3', 'empty-state-title', '没有符合当前筛选条件的已确认结论'))
+      empty.append(el('p', 'empty-state-desc', '请调整范围筛选或清空搜索关键词后重试。'))
+      els.confirmedList.append(empty)
+      return
+    }
+
+    for (const item of visible) {
+      const r = item.record
+      const card = el('article', 'card confirmed-card')
+      card.dataset.recordId = r.id
+      card.dataset.recordRev = String(r.rev)
+      card.dataset.partitionKey = partitionKeyId(item.partition_key)
+      if (item.is_pinned) card.classList.add('is-pinned')
+
+      const head = el('div', 'proposal-head')
+      const left = el('div', 'proposal-head-left')
+      left.append(el('span', 'badge badge-id', r.id + ' @ rev ' + r.rev))
+      left.append(el('span', 'badge badge-approved', 'confirmed'))
+      left.append(el('span', 'badge', formatScopeLabel(item.partition_key, projectsMap)))
+      left.append(el('span', 'topic-code', r.topic))
+      left.append(el('span', 'badge', r.kind + ' / ' + r.stage))
+      if (item.is_pinned) {
+        left.append(el('span', 'badge badge-pinned', 'L0 已置顶 (Pinned)'))
+      }
+      if (r.owner_edit) {
+        left.append(el('span', 'badge badge-owner-edit', '主人更正 (owner_edit)'))
+      }
+      head.append(left)
+
+      const rightBadges = el('div', 'risk-pills')
+      if (item.affected_plan_count > 0) {
+        rightBadges.append(
+          el('span', 'badge badge-conflict', '依赖方案 ' + item.affected_plan_count + ' 条'),
+        )
+      }
+      if (item.competing_pending_count > 0) {
+        rightBadges.append(
+          el('span', 'badge badge-risk', '关联待审 ' + item.competing_pending_count + ' 条'),
+        )
+      }
+      head.append(rightBadges)
+      card.append(head)
+
+      card.append(el('p', 'diff-text', r.text))
+
+      const detailGrid = el('div', 'detail-grid')
+
+      const evCol = el('div', 'detail-item')
+      evCol.append(el('span', 'detail-key', '依据与根来源'))
+      evCol.append(el('span', 'detail-val', r.basis))
+      const chips = el('div', 'chip-list')
+      for (const rootId of r.root_source_ids || []) {
+        chips.append(el('span', 'chip', 'root: ' + rootId))
+      }
+      evCol.append(chips)
+      detailGrid.append(evCol)
+
+      const authorCol = el('div', 'detail-item')
+      authorCol.append(el('span', 'detail-key', '原作者与审核信息'))
+      const authorLines = [
+        '原作者: ' + r.actor_id + ' (' + r.host + ' / ' + r.producer + ')',
+        '审核人: ' + (r.reviewer || '未知') + (r.confirmed_at ? ' · ' + r.confirmed_at : ''),
+      ]
+      if (r.owner_edit && r.owner_reason) {
+        authorLines.push('主人更正原因: ' + r.owner_reason)
+      }
+      authorCol.append(el('span', 'detail-val', authorLines.join('\n')))
+      detailGrid.append(authorCol)
+
+      const condCol = el('div', 'detail-item')
+      condCol.append(el('span', 'detail-key', '适用条件与版本'))
+      condCol.append(
+        el(
+          'span',
+          'detail-val',
+          '分区版本: rev ' +
+            item.partition_rev +
+            (item.prior_rev !== null ? ' · 上一版 rev ' + item.prior_rev : ' · 首个版本'),
+        ),
+      )
+      const condTags = formatConditions(r.conditions)
+      const condChips = el('div', 'chip-list')
+      if (condTags.length === 0) {
+        condChips.append(el('span', 'chip', 'conditions: 无额外条件'))
+      } else {
+        for (const tag of condTags) {
+          condChips.append(el('span', 'chip', tag))
+        }
+      }
+      condCol.append(condChips)
+      detailGrid.append(condCol)
+
+      card.append(detailGrid)
+
+      const actions = el('div', 'confirmed-actions')
+      const hint = el(
+        'span',
+        'section-hint',
+        item.can_pin
+          ? (item.is_pinned ? '当前为本项目 L0 置顶结论（替代或撤回时自动取消置顶）。' : '可置顶到本项目 L0 摘要第二位（每项目至多一条）。')
+          : '偏好类或非项目空间结论不可置顶，但支持影响预览后受控更正或方案 A 撤回。',
+      )
+      actions.append(hint)
+
+      const btnGroup = el('div', 'action-btn-group')
+      if (item.can_pin) {
+        const pinBtn = el(
+          'button',
+          item.is_pinned ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm',
+          item.is_pinned ? '取消置顶 (Unpin)' : '置顶到 L0 (Pin)',
+        )
+        pinBtn.type = 'button'
+        pinBtn.dataset.action = item.is_pinned ? 'unpin' : 'pin'
+        pinBtn.dataset.recordId = r.id
+        pinBtn.disabled = appState.busy
+        pinBtn.addEventListener('click', () => {
+          void submitPinAction(item, item.is_pinned ? 'unpin' : 'pin')
+        })
+        btnGroup.append(pinBtn)
+      }
+
+      const correctBtn = el('button', 'btn btn-secondary btn-sm', '影响预览并更正 (Correct)')
+      correctBtn.type = 'button'
+      correctBtn.dataset.action = 'correct'
+      correctBtn.dataset.recordId = r.id
+      correctBtn.disabled = appState.busy
+      correctBtn.addEventListener('click', () => {
+        void openGovernanceImpact(item, 'correct')
+      })
+      btnGroup.append(correctBtn)
+
+      const withdrawBtn = el('button', 'btn btn-reject btn-sm', '影响预览并撤回 (Withdraw)')
+      withdrawBtn.type = 'button'
+      withdrawBtn.dataset.action = 'withdraw'
+      withdrawBtn.dataset.recordId = r.id
+      withdrawBtn.disabled = appState.busy
+      withdrawBtn.addEventListener('click', () => {
+        void openGovernanceImpact(item, 'withdraw')
+      })
+      btnGroup.append(withdrawBtn)
+
+      actions.append(btnGroup)
+      card.append(actions)
+      els.confirmedList.append(card)
+    }
+  }
+
+  async function submitPinAction(item, action) {
+    if (appState.busy) return
+    const r = item.record
+    const currentPinned = getCurrentProjectPinned(appState.data, item.partition_key)
+    const payload =
+      action === 'pin'
+        ? {
+            partition_key: item.partition_key,
+            expected_partition_rev: getPartitionRev(appState.data, item.partition_key, item.partition_rev),
+            owner_operation_id: generateOwnerOperationId('pin'),
+            expected_pinned: currentPinned,
+            action: 'pin',
+            id: r.id,
+            rev: r.rev,
+          }
+        : {
+            partition_key: item.partition_key,
+            expected_partition_rev: getPartitionRev(appState.data, item.partition_key, item.partition_rev),
+            owner_operation_id: generateOwnerOperationId('unpin'),
+            expected_pinned: { id: r.id, rev: r.rev },
+            action: 'unpin',
+          }
+
+    setBusy(true)
+    hideAlert()
+    try {
+      const { status, ok, body } = await apiPost('/api/review/pin', payload)
+      if (status === 409) {
+        const code = (body && body.conflict_code) || 'pin_conflict'
+        const friendly = CONFLICT_LABELS[code] || (body && body.message) || '置顶冲突，未修改任何状态。'
+        const pinnedInfo =
+          body && body.current_pinned
+            ? '（当前实际置顶：' + body.current_pinned.id + '@' + body.current_pinned.rev + '）'
+            : ''
+        showAlert('置顶操作冲突（HTTP 409 · ' + code + '）', friendly + pinnedInfo, {
+          showRefresh: true,
+          danger: false,
+        })
+        return
+      }
+      if (!ok || !body || !body.ok) {
+        showAlert(
+          '置顶操作失败（HTTP ' + status + '）',
+          (body && body.message) || '请求未完成。',
+          { showRefresh: true, danger: true },
+        )
+        return
+      }
+
+      showBriefResult(
+        action === 'pin'
+          ? '已将 ' + r.id + '@rev ' + r.rev + ' 置顶到本项目 L0 摘要。'
+          : '已取消 ' + r.id + '@rev ' + r.rev + ' 的项目置顶。',
+        body.brief_preview || null,
+      )
+      await loadReviewState({ clearAlert: true })
+    } catch (err) {
+      showAlert('置顶请求失败', err instanceof Error ? err.message : String(err), {
+        showRefresh: true,
+        danger: true,
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function showGovernanceError(message) {
+    if (!els.governanceError) return
+    if (!message) {
+      els.governanceError.hidden = true
+      els.governanceError.textContent = ''
+      return
+    }
+    els.governanceError.textContent = message
+    els.governanceError.hidden = false
+  }
+
+  function closeGovernanceDrawer() {
+    appState.governance = null
+    showGovernanceError('')
+    if (els.governanceDrawer) {
+      els.governanceDrawer.hidden = true
+    }
+  }
+
+  async function openGovernanceImpact(item, intent, options) {
+    if (appState.busy) return
+    const opts = options || {}
+    const r = item.record
+    const payload = {
+      partition_key: item.partition_key,
+      expected_partition_rev: getPartitionRev(appState.data, item.partition_key, item.partition_rev),
+      id: r.id,
+      rev: r.rev,
+      intent,
+    }
+
+    setBusy(true)
+    hideAlert()
+    showGovernanceError('')
+    try {
+      const { status, ok, body } = await apiPost('/api/review/impact', payload)
+      if (status === 409) {
+        const code = (body && body.conflict_code) || 'stale_partition_rev'
+        showAlert(
+          '获取影响预览冲突（HTTP 409 · ' + code + '）',
+          CONFLICT_LABELS[code] || (body && body.message) || '当前分区或目标状态已更新，请先刷新页面。',
+          { showRefresh: true, danger: false },
+        )
+        return
+      }
+      if (!ok || !body || !body.ok) {
+        showAlert(
+          '获取影响预览失败（HTTP ' + status + '）',
+          (body && body.message) || '无法计算影响范围。',
+          { showRefresh: true, danger: true },
+        )
+        return
+      }
+
+      appState.governance = {
+        intent,
+        item,
+        impact: body,
+        ownerOperationId: generateOwnerOperationId(intent),
+      }
+      renderGovernanceDrawer(opts.preserveInputs === true)
+    } catch (err) {
+      showAlert('影响预览请求失败', err instanceof Error ? err.message : String(err), {
+        showRefresh: true,
+        danger: true,
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function renderGovernanceDrawer(preserveInputs) {
+    const gov = appState.governance
+    if (!gov || !els.governanceDrawer) return
+    const impact = gov.impact
+    const target = impact.target || gov.item.record
+    const isCorrect = gov.intent === 'correct'
+
+    els.governanceModeBadge.textContent = isCorrect ? '受控更正 · 影响预览' : '方案 A 撤回 · 影响预览'
+    els.governanceTitle.textContent =
+      (isCorrect ? '更正已确认结论 ' : '原子撤回已确认结论 ') + target.id + ' @ rev ' + target.rev
+
+    const summaryLines = [
+      '范围: ' + partitionKeyId(gov.item.partition_key) + ' · 分区版本 rev ' + impact.partition_rev,
+      '主题: ' + target.topic + ' (' + target.kind + ' / ' + target.stage + ')',
+      '原作者: ' + target.actor_id,
+      '现行正文: ' + target.text,
+      '预览凭证 impact_id: ' + impact.impact_id,
+    ]
+    els.governanceImpactSummary.textContent = summaryLines.join('\n')
+
+    els.governanceImpactWarnings.replaceChildren()
+    if (impact.pin_will_clear) {
+      els.governanceImpactWarnings.append(
+        el(
+          'div',
+          'inline-warning',
+          isCorrect
+            ? '置顶提醒：更正候选通过后将自动取消当前置顶，新版本不会自动继承置顶。'
+            : '置顶提醒：执行原子撤回将同步清除当前项目置顶。',
+        ),
+      )
+    }
+    if (impact.prior_rev_will_not_reactivate) {
+      els.governanceImpactWarnings.append(
+        el(
+          'div',
+          'inline-warning',
+          '版本不复活提醒：撤回后当前结论为空，旧版本 rev ' +
+            String(impact.prior_rev) +
+            ' 绝不会自动复活。',
+        ),
+      )
+    }
+
+    const plans = Array.isArray(impact.affected_plans) ? impact.affected_plans : []
+    els.governanceAffectedList.replaceChildren()
+    if (plans.length > 0) {
+      for (const wp of plans) {
+        const conds = formatConditions(wp.conditions).join(', ')
+        els.governanceAffectedList.append(
+          el('li', '', wp.id + '@rev ' + wp.rev + ' · ' + wp.topic + (conds ? ' (' + conds + ')' : '')),
+        )
+      }
+      els.governanceAffectedBox.hidden = false
+    } else {
+      els.governanceAffectedBox.hidden = true
+    }
+
+    const competing = Array.isArray(impact.competing_pending_proposals)
+      ? impact.competing_pending_proposals
+      : []
+    els.governanceCompetingList.replaceChildren()
+    if (competing.length > 0) {
+      for (const cp of competing) {
+        els.governanceCompetingList.append(
+          el(
+            'li',
+            '',
+            cp.id + ' (cand rev ' + cp.candidate_rev + ', ' + cp.origin + ', actor=' + cp.actor_id + ')',
+          ),
+        )
+      }
+      els.governanceCompetingBox.hidden = false
+    } else {
+      els.governanceCompetingBox.hidden = true
+    }
+
+    els.governanceCorrectFields.hidden = !isCorrect
+    els.governanceWithdrawFields.hidden = isCorrect
+    els.governanceSubmitBtn.textContent = isCorrect
+      ? '生成更正待审候选 (owner_correct)'
+      : '确认执行方案 A 原子撤回 (owner_withdraw)'
+
+    if (!preserveInputs) {
+      els.governanceReason.value = ''
+      if (isCorrect) {
+        els.governancePatchText.value = target.text || ''
+        els.governancePatchBasis.value = ''
+        els.governancePatchRoots.value = ''
+      } else {
+        els.governanceWithdrawConfirm.checked = false
+      }
+    }
+
+    showGovernanceError('')
+    els.governanceDrawer.hidden = false
+  }
+
+  async function submitGovernanceForm(event) {
+    event.preventDefault()
+    if (appState.busy || !appState.governance) return
+    const gov = appState.governance
+    const impact = gov.impact
+    const target = impact.target || gov.item.record
+    const reason = els.governanceReason.value.trim()
+
+    if (!reason) {
+      showGovernanceError('请填写操作原因 (reason)。')
+      return
+    }
+
+    let routePath
+    let payload
+    if (gov.intent === 'correct') {
+      const patchText = els.governancePatchText.value.trim()
+      const patchBasis = els.governancePatchBasis.value.trim()
+      const patchRoots = Array.from(
+        new Set(
+          els.governancePatchRoots.value
+            .split(/[\r\n,，]+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0),
+        ),
+      )
+      if (!patchText || !patchBasis || patchRoots.length === 0) {
+        showGovernanceError('更正操作必须填写更正后正文、新增依据和至少一条根来源 ID。')
+        return
+      }
+      routePath = '/api/review/correct'
+      payload = {
+        partition_key: gov.item.partition_key,
+        expected_partition_rev: impact.partition_rev,
+        owner_operation_id: gov.ownerOperationId,
+        id: target.id,
+        expected_target_rev: target.rev,
+        impact_id: impact.impact_id,
+        reason,
+        patch: {
+          text: patchText,
+          basis: patchBasis,
+          root_source_ids: patchRoots,
+        },
+      }
+    } else {
+      if (!els.governanceWithdrawConfirm.checked) {
+        showGovernanceError('请先勾选确认框，确认已核对影响预览再执行原子撤回。')
+        return
+      }
+      routePath = '/api/review/withdraw'
+      payload = {
+        partition_key: gov.item.partition_key,
+        expected_partition_rev: impact.partition_rev,
+        owner_operation_id: gov.ownerOperationId,
+        id: target.id,
+        expected_target_rev: target.rev,
+        impact_id: impact.impact_id,
+        reason,
+      }
+    }
+
+    setBusy(true)
+    showGovernanceError('')
+    hideAlert()
+    try {
+      const { status, ok, body } = await apiPost(routePath, payload)
+      if (status === 409) {
+        const code = (body && body.conflict_code) || 'conflict'
+        const friendly = CONFLICT_LABELS[code] || (body && body.message) || '操作冲突，未写入任何状态。'
+        const planSummary =
+          body && Array.isArray(body.affected_plans)
+            ? '（最新受影响方案数：' + body.affected_plans.length + '）'
+            : ''
+        showGovernanceError('HTTP 409 · ' + code + '：' + friendly + planSummary)
+        showAlert('纠错操作冲突（HTTP 409 · ' + code + '）', friendly + planSummary, {
+          showRefresh: true,
+          danger: false,
+        })
+        return
+      }
+      if (!ok || !body || !body.ok) {
+        const msg = (body && body.message) || '提交失败（HTTP ' + status + '）。'
+        showGovernanceError(msg)
+        return
+      }
+
+      const resData = body.result || {}
+      closeGovernanceDrawer()
+      if (gov.intent === 'correct') {
+        showBriefResult(
+          '已创建更正待审候选 ' +
+            (resData.proposal_id || '?') +
+            '（原版本 ' +
+            target.id +
+            '@rev ' +
+            target.rev +
+            ' 在批准前继续生效）。',
+          null,
+        )
+        await loadReviewState({ clearAlert: true })
+        switchTab('pending')
+      } else {
+        showBriefResult(
+          '已执行方案 A 原子撤回：' +
+            target.id +
+            '@rev ' +
+            target.rev +
+            ' 已停用（审计提议 ' +
+            (resData.proposal_id || '?') +
+            '，旧版不复活）。',
+          body.brief_preview || null,
+        )
+        await loadReviewState({ clearAlert: true })
+      }
+    } catch (err) {
+      showGovernanceError('请求异常：' + (err instanceof Error ? err.message : String(err)))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -2292,8 +3080,55 @@
     })
 
     els.tabBtnPending.addEventListener('click', () => switchTab('pending'))
+    if (els.tabBtnConfirmed) {
+      els.tabBtnConfirmed.addEventListener('click', () => switchTab('confirmed'))
+    }
     els.tabBtnHistory.addEventListener('click', () => switchTab('history'))
     els.tabBtnTransfer.addEventListener('click', () => switchTab('transfer'))
+
+    if (els.confirmedScopeFilter) {
+      els.confirmedScopeFilter.addEventListener('change', () => {
+        appState.confirmedScopeFilter = els.confirmedScopeFilter.value
+        if (appState.data) renderConfirmedRecords(appState.data)
+      })
+    }
+
+    if (els.confirmedSearchInput) {
+      els.confirmedSearchInput.addEventListener('input', () => {
+        appState.confirmedSearchQuery = els.confirmedSearchInput.value
+        if (appState.data) renderConfirmedRecords(appState.data)
+      })
+    }
+
+    if (els.governanceCloseBtn) {
+      els.governanceCloseBtn.addEventListener('click', () => {
+        closeGovernanceDrawer()
+      })
+    }
+
+    if (els.governanceRepreviewBtn) {
+      els.governanceRepreviewBtn.addEventListener('click', () => {
+        if (!appState.governance) return
+        const gov = appState.governance
+        void loadReviewState().then(() => {
+          const freshList = (appState.data && appState.data.confirmed_records) || []
+          const freshItem =
+            freshList.find(
+              (c) =>
+                samePartitionKey(c.partition_key, gov.item.partition_key) &&
+                c.record.id === gov.item.record.id &&
+                c.record.rev === gov.item.record.rev,
+            ) || gov.item
+          return openGovernanceImpact(freshItem, gov.intent, { preserveInputs: true })
+        })
+      })
+    }
+
+    if (els.governanceForm) {
+      els.governanceForm.addEventListener('submit', (event) => {
+        void submitGovernanceForm(event)
+      })
+    }
 
     els.pendingScopeFilter.addEventListener('change', () => {
       appState.pendingScopeFilter = els.pendingScopeFilter.value

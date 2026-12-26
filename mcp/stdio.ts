@@ -1,31 +1,35 @@
 /**
- * Thin stdio MCP adapter for Lethemnesis v0.1.
+ * Thin stdio MCP adapter for Lethemnesis v0.1.5.
  *
  * Design & security invariants:
  * - Startup is side-effect free (no record writes, no stdout logging, lazy daemon ensure).
- * - Exposes STRICTLY 4 tools: `brief`, `search`, `get`, `propose` (no approve tool).
- * - Host/actor/instance/producer binding comes strictly from startup env config.
- * - Rejects forbidden caller-supplied fields anywhere in tool args as a normal `needs_input` result.
+ * - Uses the low-level MCP `Server` with `ListToolsRequestSchema` and `CallToolRequestSchema`
+ *   so `tools/list` publishes the exact D2 `contracts/tools.list.json` 4 flat object-root schemas
+ *   (no `outputSchema`, no root combinators) while `tools/call` routes raw JSON arguments directly
+ *   through Layer-2 strict validation (`validateMcpToolArgs`) BEFORE any coercion, stripping,
+ *   or storage/daemon access.
+ * - Host/actor/instance/producer/session-authority binding comes strictly from trusted startup env config;
+ *   `LETHEMNESIS_PRODUCER=agent_direct` never implies `main_session_verified: true`.
  * - All contract outcomes (`recorded`, `pending`, `duplicate`, `needs_input`, `conflict`,
- *   `unbound`, `unavailable`, `lines/text`, `items`, `item`) return normal MCP tool results
- *   (`isError` NOT true, NO `outputSchema`) per `integrations/dsh.md`.
+ *   `unbound`, `unavailable`, `stale_cursor`, `item_too_large`, `lines/text`, `items`, `item`)
+ *   return normal MCP tool results (`isError` NOT true).
  * - Only genuine daemon/transport/storage failure sets `isError: true` with `saved: false`.
  */
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { z } from 'zod'
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
 import {
-  FORBIDDEN_CALLER_FIELDS,
   PRODUCERS,
   RESERVED_PRODUCERS,
+  SCHEMA_VERSION,
+  SESSION_ROLES,
 } from '../core/types.ts'
-import type { BindingContext, Producer, StorePort } from '../core/types.ts'
-import { isPlainObject } from '../core/policy.ts'
+import type { BindingContext, Producer, SessionRole, StorePort } from '../core/types.ts'
 import {
   DATA_DIR_ENV_VAR,
   assertSafeDataDir,
@@ -34,6 +38,13 @@ import {
 } from '../core/store.ts'
 import { ensureDaemon } from '../server/start.ts'
 import type { DaemonConnection } from '../server/start.ts'
+import {
+  PUBLISHED_MCP_TOOLS,
+  findForbiddenCallerFieldsDeep,
+  validateMcpToolArgs,
+} from './contract.ts'
+
+export { PUBLISHED_MCP_TOOLS, findForbiddenCallerFieldsDeep, validateMcpToolArgs }
 
 export const ACTOR_ID_ENV_VAR = 'LETHEMNESIS_ACTOR_ID' as const
 export const HOST_ENV_VAR = 'LETHEMNESIS_HOST' as const
@@ -42,6 +53,11 @@ export const PRODUCER_ENV_VAR = 'LETHEMNESIS_PRODUCER' as const
 export const PROJECT_ID_ENV_VAR = 'LETHEMNESIS_PROJECT_ID' as const
 export const WORKSPACE_DIR_ENV_VAR = 'LETHEMNESIS_WORKSPACE_DIR' as const
 export const ALLOW_UNPINNED_PROJECTS_ENV_VAR = 'LETHEMNESIS_ALLOW_UNPINNED_PROJECTS' as const
+export const SESSION_ROLE_ENV_VAR = 'LETHEMNESIS_SESSION_ROLE' as const
+export const MAIN_SESSION_VERIFIED_ENV_VAR = 'LETHEMNESIS_MAIN_SESSION_VERIFIED' as const
+export const IS_BACKGROUND_ENV_VAR = 'LETHEMNESIS_IS_BACKGROUND' as const
+export const ALLOW_GLOBAL_FALLBACK_ENV_VAR = 'LETHEMNESIS_ALLOW_GLOBAL_FALLBACK' as const
+export const BRIDGE_PARENT_CONTEXT_ENV_VAR = 'AGENT_BRIDGE_PARENT_CONTEXT' as const
 
 export interface BindingEnvConfig {
   readonly dataDir: string
@@ -52,12 +68,16 @@ export interface BindingEnvConfig {
   readonly project_id?: string
   readonly workspace_dir?: string
   readonly allow_unpinned_projects?: boolean
+  readonly session_role?: SessionRole
+  readonly main_session_verified?: boolean
+  readonly is_background?: boolean
+  readonly allow_global_fallback?: boolean
 }
 
 const ASCII_CONTROL_CHARS = /[\x00-\x1f\x7f]/
 const PRODUCER_SET: ReadonlySet<string> = new Set(PRODUCERS)
 const RESERVED_PRODUCER_SET: ReadonlySet<string> = new Set(RESERVED_PRODUCERS)
-const FORBIDDEN_FIELD_SET: ReadonlySet<string> = new Set(FORBIDDEN_CALLER_FIELDS)
+const SESSION_ROLE_SET: ReadonlySet<string> = new Set(SESSION_ROLES)
 
 function requireNonEmptyEnvString(value: string | undefined, varName: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -67,6 +87,17 @@ function requireNonEmptyEnvString(value: string | undefined, varName: string): s
     throw new Error(`${varName} contains invalid control characters`)
   }
   return value.trim()
+}
+
+function parseOptionalStrictBooleanEnv(
+  value: string | undefined,
+  varName: string,
+): boolean | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  if (trimmed === '1') return true
+  if (trimmed === '0') return false
+  throw new Error(`${varName} must be "1" or "0" when set`)
 }
 
 export function parseBindingConfigFromEnv(
@@ -84,12 +115,12 @@ export function parseBindingConfigFromEnv(
     const trimmed = rawProducer.trim()
     if (RESERVED_PRODUCER_SET.has(trimmed)) {
       throw new Error(
-        `Reserved ${PRODUCER_ENV_VAR} "${trimmed}" is not permitted on the v0.1 agent channel`,
+        `Reserved ${PRODUCER_ENV_VAR} "${trimmed}" is not permitted on the v0.1.5 agent channel`,
       )
     }
     if (!PRODUCER_SET.has(trimmed)) {
       throw new Error(
-        `Invalid ${PRODUCER_ENV_VAR} "${trimmed}"; v0.1 agent channel requires "agent_direct"`,
+        `Invalid ${PRODUCER_ENV_VAR} "${trimmed}"; v0.1.5 agent channel requires "agent_direct"`,
       )
     }
     producer = trimmed as Producer
@@ -112,6 +143,40 @@ export function parseBindingConfigFromEnv(
 
   const allowUnpinnedProjects = env[ALLOW_UNPINNED_PROJECTS_ENV_VAR]?.trim() === '1'
 
+  let sessionRole: SessionRole | undefined
+  const rawSessionRole = env[SESSION_ROLE_ENV_VAR]
+  if (rawSessionRole !== undefined) {
+    const trimmedRole = rawSessionRole.trim()
+    if (!SESSION_ROLE_SET.has(trimmedRole)) {
+      throw new Error(
+        `${SESSION_ROLE_ENV_VAR} must be one of: ${SESSION_ROLES.join(', ')}`,
+      )
+    }
+    sessionRole = trimmedRole as SessionRole
+  }
+
+  const backgroundFlag = parseOptionalStrictBooleanEnv(
+    env[IS_BACKGROUND_ENV_VAR],
+    IS_BACKGROUND_ENV_VAR,
+  )
+  const mainFlag = parseOptionalStrictBooleanEnv(
+    env[MAIN_SESSION_VERIFIED_ENV_VAR],
+    MAIN_SESSION_VERIFIED_ENV_VAR,
+  )
+  const allowGlobalFallback = parseOptionalStrictBooleanEnv(
+    env[ALLOW_GLOBAL_FALLBACK_ENV_VAR],
+    ALLOW_GLOBAL_FALLBACK_ENV_VAR,
+  )
+  // AGENT_BRIDGE_PARENT_CONTEXT=worker is strictly a write-denial signal; its
+  // absence never proves that the current session is a trusted main session.
+  const bridgeWorker =
+    env[BRIDGE_PARENT_CONTEXT_ENV_VAR]?.trim().toLowerCase() === 'worker'
+  const isBackground = bridgeWorker ? true : backgroundFlag
+  const mainSessionVerified =
+    mainFlag === undefined
+      ? undefined
+      : mainFlag && isBackground !== true && sessionRole === 'main'
+
   return {
     dataDir,
     actor_id: actorId,
@@ -121,6 +186,10 @@ export function parseBindingConfigFromEnv(
     ...(projectId !== undefined ? { project_id: projectId } : {}),
     ...(workspaceDir !== undefined ? { workspace_dir: workspaceDir } : {}),
     allow_unpinned_projects: allowUnpinnedProjects,
+    ...(sessionRole !== undefined ? { session_role: sessionRole } : {}),
+    ...(mainSessionVerified !== undefined ? { main_session_verified: mainSessionVerified } : {}),
+    ...(isBackground !== undefined ? { is_background: isBackground } : {}),
+    ...(allowGlobalFallback !== undefined ? { allow_global_fallback: allowGlobalFallback } : {}),
   }
 }
 
@@ -150,42 +219,27 @@ export async function resolveEffectiveBinding(
     boundProjectId = null
   }
 
+  const isBackground = config.is_background === true
+  const verifiedMain =
+    !isBackground &&
+    config.session_role === 'main' &&
+    config.main_session_verified === true
+
   return {
     actor_id: config.actor_id,
     host: config.host,
     instance: config.instance,
     producer: config.producer,
     ...(boundProjectId !== undefined ? { bound_project_id: boundProjectId } : {}),
+    ...(config.session_role !== undefined ? { session_role: config.session_role } : {}),
+    ...(config.main_session_verified !== undefined
+      ? { main_session_verified: verifiedMain }
+      : {}),
+    ...(config.is_background !== undefined ? { is_background: isBackground } : {}),
+    ...(config.allow_global_fallback !== undefined
+      ? { allow_global_fallback: config.allow_global_fallback }
+      : {}),
   }
-}
-
-export function findForbiddenCallerFieldsDeep(
-  value: unknown,
-  rejectStatusOnRoot = false,
-  prefix = '',
-): string[] {
-  const found: string[] = []
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      found.push(...findForbiddenCallerFieldsDeep(value[i], false, `${prefix}[${i}]`))
-    }
-    return found
-  }
-  if (!isPlainObject(value)) return found
-
-  for (const key of Object.keys(value)) {
-    const v = value[key]
-    if (v === undefined) continue
-    const pathLabel = prefix.length > 0 ? `${prefix}.${key}` : key
-    if (FORBIDDEN_FIELD_SET.has(key) || (rejectStatusOnRoot && key === 'status')) {
-      found.push(pathLabel)
-      continue
-    }
-    if (isPlainObject(v) || Array.isArray(v)) {
-      found.push(...findForbiddenCallerFieldsDeep(v, false, pathLabel))
-    }
-  }
-  return found
 }
 
 function normalToolResult(payload: unknown): {
@@ -220,53 +274,21 @@ function serviceErrorToolResult(message: string): {
   }
 }
 
-const targetInputSchema = z.looseObject({
-  space: z.string().describe('Target space: "global", "project", or "personal".'),
-  project_id: z
-    .string()
-    .optional()
-    .describe('Registered project ID (required for space="project", optional for space="personal").'),
-})
-
-const recordRefInputSchema = z.looseObject({
-  id: z.string(),
-  rev: z.number(),
-})
-
-const changeInputSchema = z.looseObject({
-  kind: z
-    .string()
-    .optional()
-    .describe(
-      'progress | observation | hypothesis | experience | episode | decision | preference | deployment | acceptance',
-    ),
-  stage: z
-    .string()
-    .optional()
-    .describe('general | planned | implemented | tested | deployed | accepted'),
-  topic: z.string().optional(),
-  text: z.string().optional(),
-  basis: z.string().optional(),
-  root_source_ids: z.array(z.string()).optional(),
-  conditions: z.record(z.string(), z.unknown()).optional(),
-  replaces: recordRefInputSchema.optional(),
-  next_step: z.string().optional(),
-  linked_event_id: z.string().optional(),
-  excerpt_of: recordRefInputSchema.optional(),
-  action: z.string().optional(),
-  participants: z.array(z.string()).optional(),
-  event_time: z.string().optional(),
-  firsthand: z.boolean().optional(),
-})
-
 export function createLethemnesisMcpServer(
   config: BindingEnvConfig,
   env: NodeJS.ProcessEnv = process.env,
-): McpServer {
-  const server = new McpServer({
-    name: 'lethemnesis',
-    version: '0.1.0',
-  })
+): Server {
+  const server = new Server(
+    {
+      name: 'lethemnesis',
+      version: SCHEMA_VERSION,
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
+    },
+  )
 
   const store = createStore({ dataDir: config.dataDir, env })
   let cachedDaemon: DaemonConnection | null = null
@@ -343,185 +365,80 @@ export function createLethemnesisMcpServer(
     }
   }
 
-  // Tool 1: brief
-  server.registerTool(
-    'brief',
-    {
-      description:
-        'Return the L0 confirmed summary (at most 3 lines and 500 Unicode code points) for the specified target scope.',
-      inputSchema: z.looseObject({
-        target: targetInputSchema.optional(),
-      }),
-    },
-    async (args) => {
-      const forbidden = findForbiddenCallerFieldsDeep(args)
-      if (forbidden.length > 0) {
-        return normalToolResult({
-          error: 'needs_input',
-          message: `Forbidden caller-supplied field(s): ${forbidden.join(', ')}`,
-        })
-      }
-      if (!args.target) {
-        return normalToolResult({
-          error: 'needs_input',
-          message: 'target is required',
-        })
-      }
-      const bindingRes = await resolveBindingSafe()
-      if (!bindingRes.ok) {
-        return serviceErrorToolResult(bindingRes.message)
-      }
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: PUBLISHED_MCP_TOOLS.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema as { type: 'object'; [key: string]: unknown },
+    })),
+  }))
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const toolName = request.params.name
+    const rawArgs: unknown = request.params.arguments ?? {}
+
+    // Layer-2 strict raw-argument validation BEFORE any storage or daemon access.
+    const checked = validateMcpToolArgs(toolName, rawArgs)
+    if (!checked.ok) {
+      return normalToolResult(checked.response)
+    }
+
+    const args = rawArgs as Record<string, unknown>
+    const bindingRes = await resolveBindingSafe()
+    if (!bindingRes.ok) {
+      return serviceErrorToolResult(bindingRes.message)
+    }
+
+    if (toolName === 'brief') {
       const res = await callDaemonEndpoint('/api/v1/mcp/brief', {
         binding: bindingRes.binding,
-        target: args.target,
+        target: args['target'],
       })
       return res.ok ? normalToolResult(res.data) : serviceErrorToolResult(res.message)
-    },
-  )
+    }
 
-  // Tool 2: search
-  server.registerTool(
-    'search',
-    {
-      description:
-        'Search active records in the specified target scope using a text query or { "mode": "recent" }. Returns at most 3 summaries.',
-      inputSchema: z.looseObject({
-        target: targetInputSchema.optional(),
-        query: z
-          .union([z.string(), z.looseObject({ mode: z.string() })])
-          .optional()
-          .describe('Non-empty search query string or { "mode": "recent" }.'),
-      }),
-    },
-    async (args) => {
-      const forbidden = findForbiddenCallerFieldsDeep(args)
-      if (forbidden.length > 0) {
-        return normalToolResult({
-          error: 'needs_input',
-          message: `Forbidden caller-supplied field(s): ${forbidden.join(', ')}`,
-        })
-      }
-      if (!args.target || args.query === undefined) {
-        return normalToolResult({
-          error: 'needs_input',
-          message: 'target and query are required',
-        })
-      }
-      const bindingRes = await resolveBindingSafe()
-      if (!bindingRes.ok) {
-        return serviceErrorToolResult(bindingRes.message)
-      }
+    if (toolName === 'search') {
       const res = await callDaemonEndpoint('/api/v1/mcp/search', {
         binding: bindingRes.binding,
-        target: args.target,
-        query: args.query,
+        target: args['target'],
+        query: args['query'],
       })
       return res.ok ? normalToolResult(res.data) : serviceErrorToolResult(res.message)
-    },
-  )
+    }
 
-  // Tool 3: get
-  server.registerTool(
-    'get',
-    {
-      description:
-        'Inspect a specific record and its sources/history (L2) in the specified target scope. Returns { "error": "unavailable" } for unauthorized, missing, pending, rejected, or withdrawn items.',
-      inputSchema: z.looseObject({
-        target: targetInputSchema.optional(),
-        id: z.string().optional().describe('Record ID (e.g. "R1", "D1").'),
-        rev: z.number().optional().describe('Optional historical revision number (>= 1).'),
-      }),
-    },
-    async (args) => {
-      const forbidden = findForbiddenCallerFieldsDeep(args)
-      if (forbidden.length > 0) {
-        return normalToolResult({
-          error: 'needs_input',
-          message: `Forbidden caller-supplied field(s): ${forbidden.join(', ')}`,
-        })
-      }
-      if (!args.target || typeof args.id !== 'string' || args.id.trim().length === 0) {
-        return normalToolResult({
-          error: 'needs_input',
-          message: 'target and non-empty id are required',
-        })
-      }
-      const bindingRes = await resolveBindingSafe()
-      if (!bindingRes.ok) {
-        return serviceErrorToolResult(bindingRes.message)
-      }
-      const res = await callDaemonEndpoint('/api/v1/mcp/get', {
+    if (toolName === 'get') {
+      const payload: Record<string, unknown> = {
         binding: bindingRes.binding,
-        target: args.target,
-        id: args.id,
-        ...(args.rev !== undefined ? { rev: args.rev } : {}),
-      })
-      return res.ok ? normalToolResult(res.data) : serviceErrorToolResult(res.message)
-    },
-  )
-
-  // Tool 4: propose
-  server.registerTool(
-    'propose',
-    {
-      description:
-        'Unified write entry point. Persists low-risk records immediately and routes high-risk changes to the owner review Inbox.',
-      inputSchema: z.looseObject({
-        target: targetInputSchema.optional(),
-        change: changeInputSchema.optional(),
-        operation_id: z
-          .string()
-          .optional()
-          .describe('Caller-chosen idempotency key unique per distinct write intent.'),
-      }),
-    },
-    async (args) => {
-      const topForbidden = findForbiddenCallerFieldsDeep(args)
-      const changeForbidden = isPlainObject(args.change)
-        ? findForbiddenCallerFieldsDeep(args.change, true, 'change')
-        : []
-      const allForbidden = Array.from(new Set([...topForbidden, ...changeForbidden]))
-      if (allForbidden.length > 0) {
-        return normalToolResult({
-          status: 'needs_input',
-          reasons: [],
-          message: `Forbidden caller-supplied field(s): ${allForbidden.join(', ')}`,
-        })
+        target: args['target'],
       }
-      if (!args.target || !args.change || typeof args.operation_id !== 'string') {
-        const missing: string[] = []
-        if (!args.target) missing.push('target')
-        if (!args.change) missing.push('change')
-        if (typeof args.operation_id !== 'string' || args.operation_id.trim().length === 0) {
-          missing.push('operation_id')
+      if (args['refs'] !== undefined) {
+        payload['refs'] = args['refs']
+      } else {
+        payload['id'] = args['id']
+        if (args['rev'] !== undefined) {
+          payload['rev'] = args['rev']
         }
-        return normalToolResult({
-          status: 'needs_input',
-          reasons: [],
-          message: `Missing required field(s): ${missing.join(', ')}`,
-          missing_fields: missing,
-        })
       }
-      const bindingRes = await resolveBindingSafe()
-      if (!bindingRes.ok) {
-        return serviceErrorToolResult(bindingRes.message)
-      }
-      const res = await callDaemonEndpoint('/api/v1/mcp/propose', {
-        binding: bindingRes.binding,
-        target: args.target,
-        change: args.change,
-        operation_id: args.operation_id,
-      })
+      const res = await callDaemonEndpoint('/api/v1/mcp/get', payload)
       return res.ok ? normalToolResult(res.data) : serviceErrorToolResult(res.message)
-    },
-  )
+    }
+
+    // toolName === 'propose'
+    const res = await callDaemonEndpoint('/api/v1/mcp/propose', {
+      binding: bindingRes.binding,
+      target: args['target'],
+      change: args['change'],
+      operation_id: args['operation_id'],
+    })
+    return res.ok ? normalToolResult(res.data) : serviceErrorToolResult(res.message)
+  })
 
   return server
 }
 
 export async function runStdioMcpAdapter(
   env: NodeJS.ProcessEnv = process.env,
-): Promise<McpServer> {
+): Promise<Server> {
   const config = parseBindingConfigFromEnv(env)
   const server = createLethemnesisMcpServer(config, env)
   const transport = new StdioServerTransport()
