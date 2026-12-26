@@ -93,7 +93,9 @@ node -e "const fs=require('node:fs'), cp=require('node:child_process'), p=requir
 | 账本 / 字段 | 键格式与校验契约 |
 |---|---|
 | `operations` | 键为紧凑 JSON `["<actor_id>","<host>","<instance>","<operation_id>"]`。仅记录 Agent 真实发起的首次提交结果（`recorded / pending / duplicate`）与初始规范载荷 SHA-256（`payload_hash`）。后续审批裁决绝不篡改原 `pending` 回执 |
-| `owner_actions` | 键为紧凑 JSON `["<reviewer>","<owner_operation_id>"]`。每条含唯一的 `owner_action_id`（如 `W1`）、`reviewer`、`owner_operation_id`、`action`（`reopen/correct/withdraw/pin/unpin/approve/reject/defer/batch`）、UTC 时间戳、请求摘要、`committed_partition_rev`（`<= partition_rev`）与首次执行结果 |
+| `owner_actions` | 键为紧凑 JSON `["<reviewer>","<owner_operation_id>"]`。每条含唯一的 `owner_action_id`（如 `W1`）、`reviewer`、`owner_operation_id`、`action`（`reopen/correct/withdraw/pin/unpin/approve/reject/defer/batch`）、UTC 时间戳、包含 `expected_partition_rev` 在内的原始规范请求摘要（`payload_hash`）、`committed_partition_rev`（`<= partition_rev`）与首次执行结果 |
+
+> **未发布开发样本兼容边界**：`0.1` 正式导出包不含 `owner_actions`，升级路径不受影响。早期 `v0.1.5` 开发快照（`dev@65d82cc` 及之前，尚未将 `expected_partition_rev` 计入 `owner_actions[*].payload_hash`）生成的未发布开发包仍可通过预检与恢复，但原样重放其中旧开发回执的 `owner_operation_id` 会因摘要算法差异返回 `operation_payload_mismatch`（不改写分区状态）。未发布的开发样本应基于 PR #4 之后的提交重新生成；参见 `docs/decisions/0002-owner-action-precondition-hash.md`。
 
 每条 `0.1.5` 提议（`proposals[]`）均显式标明 `origin`：
 - **`agent_propose`**：由 Agent 提交。必带 `operation_id`，并在 `operations` 中存在指向该提议 `candidate_rev: 1` 的 `pending` 回执；不带任何 `owner_*` 发起字段。
