@@ -3,6 +3,9 @@ export type SessionKind = 'main' | 'subagent' | 'side' | 'rewind' | 'unknown'
 export const MAIN_SESSION_REQUIRED_MESSAGE: string
 export const MAIN_SESSION_REQUIRED_CODE: string
 export const MAIN_SESSION_REQUIRED_NAME: string
+export const WORKSPACE_BINDING_MISMATCH_MESSAGE: string
+export const WORKSPACE_BINDING_MISMATCH_CODE: string
+export const WORKSPACE_BINDING_MISMATCH_NAME: string
 export const name: string
 export const inject: string[]
 
@@ -30,13 +33,34 @@ export interface ManagedServerConfig {
   }
 }
 export function parseServerConfig(raw: unknown): ManagedServerConfig
+export interface WorkspacePolicy {
+  dataDir?: string
+  workspaceDir?: string
+  projectId?: string
+}
+export interface WorkspacePreflightResult {
+  ok: boolean
+  code?: string
+  message?: string
+  detail?: string
+  actualProjectId?: string
+  fixedProjectId?: string
+  expectedProjectId?: string
+}
+export function resolveWorkspacePolicy(env: Record<string, string> | undefined): WorkspacePolicy | undefined
+export function preflightWorkspace(input: WorkspacePolicy & {
+  sessionCwd?: unknown
+  expectedProjectId?: string
+}): WorkspacePreflightResult
 export function resolveHostGuardConfig(config: unknown): {
   prefixes: string[]
   server?: ManagedServerConfig
+  workspacePolicy?: WorkspacePolicy
 }
 export function evaluateToolCall(
   execution: { name: string; agent?: { session?: { header?: unknown } } },
   prefixes: readonly string[],
+  workspacePolicy?: WorkspacePolicy,
 ):
   | {
       allow: boolean

@@ -4,6 +4,10 @@
 > revalidation and host spill receipts are in
 > [Final DSH guard entry — PR #5 integration](#final-dsh-entry) below. The earlier
 > 65d82cc addendum is retained as history.
+>
+> **Workspace-binding addendum (2026-12-27):** the Host guard now also checks the
+> live session cwd against the fixed project binding; see
+> [Workspace-binding recheck addendum](#workspace-binding-recheck-addendum-2026-12-27).
 
 **Status:** live-verified on DSH Desktop `0.3.0-rc.5` against commit
 `404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). The latest
@@ -545,3 +549,88 @@ no-file-read recovery failure for an oversized single record, not a simulated on
 `filter`/`scope_summary`/`brief` data for the registered project but
 `search {mode:"handoff"}` returned `{"error":"unbound"}`; this is the preserved dev
 policy.
+
+## Workspace-binding recheck addendum (2026-12-27)
+
+**Why.** The earlier main-session guard verified only session identity. If the
+managed entry was pinned to workspace A while the live DSH session header had
+`cwd: B`, a valid main session from B could still call the entry with target A:
+the guard saw a main session, and `mcp/stdio.ts` saw a fixed binding and target
+that both said A. The actual `session.header.cwd` was not part of either check.
+This was reproduced natively in DSH and by an independent guard + real-SDK/stdio
+reproducer. This addendum closes that path without changing main-identity
+semantics or the merged `mcp/stdio.ts` env gates.
+
+**Call-time workspace check.** For a managed entry (`server` configured), every
+guarded tool call now also passes a workspace preflight before the Host releases
+it to MCP:
+
+- `mcp/stdio.ts` process cwd is not used. The Host reads the live
+  `exec.agent.session.header.cwd`, canonicalizes it with the host real path, and
+  maps it to exactly one project through the trusted
+  `<LETHEMNESIS_DATA_DIR>\registry.json`. Matching is exact against registered
+  aliases only; prefix/ancestor matching (for example a nested directory or a
+  lookalike sibling) and ambiguous mappings are not evidence.
+- The fixed binding comes from `LETHEMNESIS_WORKSPACE_DIR` and/or
+  `LETHEMNESIS_PROJECT_ID` in the managed `server.env`. A fixed workspace must map
+  to its project and agree with an explicit project id; a project-id-only entry
+  maps the session directory to that same project. Several registered paths for
+  one project are aliases of that single project; an unregistered path is never
+  accepted.
+- Missing/relative/nonexistent cwd, no mapping, a missing/corrupt registry, a
+  different project, a changed session cwd, or a directory from another project
+  all fail closed with `WORKSPACE_BINDING_MISMATCH: the session working directory
+  does not match the trusted project binding for this memory entry.` The MCP
+  adapter is not called. `MAIN_SESSION_REQUIRED` still governs non-main writes.
+  Ordinary `subagent` / `subagent_fork` children may read only when this
+  workspace check passes and may not write.
+
+**Startup preflight.** Before creating the DSH session or sending its opening,
+the observer runs:
+
+```powershell
+node '<lethemnesis-checkout>\integrations\dsh\host-guard\preflight.mjs' `
+  --session-cwd '<actual DSH session cwd>' `
+  --data-dir '<data dir>' `
+  --workspace-dir '<registered project workspace>' `
+  --expected-project-id '<expected project id>'
+```
+
+Options default from the `LETHEMNESIS_*` environment. Exit 0 means the actual
+directory, fixed binding and expected project agree through the registry; exit 1
+means rejection (do not mount the main-verified entry or send the opening); exit
+2 is a usage error. The actual session directory must be passed explicitly:
+neither this CLI's cwd nor the MCP process cwd is session evidence. This preflight
+is the startup half only; the Host `ctx.tools.guard` check above remains enforced
+even if a launcher is bypassed or a session directory changes.
+
+**Isolation verification on the revised code.**
+
+- The independent synthetic guard + real stdio reproducer (the same case that
+  previously wrote R2 from a B-cwd session) now reports
+  `WORKSPACE_BINDING_MISMATCH` before MCP for B→A and B→B-fixed-A, while A→A
+  still records and reads back R1 and the child A→A write is still denied by
+  `MAIN_SESSION_REQUIRED`.
+- Native DSH headless, fresh isolated `DSH_HOME`/profile, independent synthetic
+  data and the same named preset for parent and children:
+  - main from A through the direct entry wrote R1 and via the alias wrote R2;
+    both `get` round-trips succeeded; real `subagent` and `subagent_fork` children
+    read R1/R2 and their direct/alias writes were denied with
+    `MAIN_SESSION_REQUIRED`;
+  - startup preflight returned exit 0 for the registered A directory and exit 1
+    for the registered B directory and an unregistered directory;
+  - with preflight deliberately bypassed, a main session started in B (`cwd: B`)
+    calling either entry for target A or target B got
+    `WORKSPACE_BINDING_MISMATCH` before MCP (four calls); A remained rev 3,
+    2 records, 0 proposals, 2 operation receipts and byte-identical to the
+    post-main snapshot, and B had no partition file; an unregistered-cwd session
+    produced the same two-entry denial with no change;
+  - missing cwd, cwd changed between calls, a project-id-only entry and a project
+    with multiple registered paths are covered by the host-guard tests and
+    startup-preflight function tests. DSH does not expose a native way to omit or
+    change a live session cwd, so those are component/preflight cases, not
+    claimed as native runs.
+- Guard-only prefix mode (`toolPrefixes`, no managed `server`) intentionally
+  remains identity-only because it has no trusted workspace binding; use the
+  managed entry for any H01 workspace claim. H02 was not rerun; this change is
+  limited to the Host workspace gate, preflight CLI, tests and documentation.

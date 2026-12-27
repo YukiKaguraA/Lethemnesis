@@ -19,9 +19,38 @@ The guard is a Host plugin (`ctx.tools.guard`) that runs after policy/approval a
   field and DSH's own `delegationDepthOf` treats a valid root header as top-level.
   Runtime `agent.options.subagentDepth` can only deepen, never lower, the depth.
 - everything else (subagent, side, rewind, missing header/id/version, runtime
-  `subagentDepth` > 0, unknown caller) is not trusted main: `brief` / `search` /
-  `get` remain allowed, any write tool such as `propose` is denied with
-  `MAIN_SESSION_REQUIRED`. An absent header is never turned into depth 0.
+  `subagentDepth` > 0, unknown caller) is not trusted main: any write tool such as
+  `propose` is denied with `MAIN_SESSION_REQUIRED`. An absent header is never turned
+  into depth 0.
+
+For a managed entry (`server` configured), **every** guarded call additionally
+rechecks the live `session.header.cwd` against the entry's trusted workspace
+binding and the project registry **before the MCP adapter is called**. The actual
+session directory must resolve to one registered project; its project id must equal
+the fixed binding (and, for an explicitly supplied expected project, that expected
+id too). The fixed binding comes from `LETHEMNESIS_WORKSPACE_DIR` and/or
+`LETHEMNESIS_PROJECT_ID` in `server.env`; the registry is read at call time from
+`<LETHEMNESIS_DATA_DIR>\registry.json`. Missing/relative/nonexistent cwd, missing or
+corrupt registry, unregistered paths, prefix-only matches (for example a
+subdirectory or sibling), an ambiguous path mapping, or a session cwd that changed
+after the first call all fail closed with `WORKSPACE_BINDING_MISMATCH`, without
+calling MCP. `MAIN_SESSION_REQUIRED` still applies to non-main writes. Non-main
+sessions (including `subagent` and `subagent_fork`) can read only when this
+workspace check passes; read still requires host-verifiable workspace information.
+
+Workspace binding rules:
+
+- a fixed `LETHEMNESIS_WORKSPACE_DIR` must resolve through the trusted registry to
+  one project, and its optional `LETHEMNESIS_PROJECT_ID` must agree with that
+  project;
+- an entry with only `LETHEMNESIS_PROJECT_ID` accepts a session cwd only if the
+  registry maps that exact path to that project;
+- a project with several registered paths treats them as aliases of that same
+  project (a registered alias is accepted; unregistered subdirectories and
+  lookalike paths are not);
+- the session cwd is canonicalized with the host's real path and compared exactly
+  against registered paths. The MCP adapter process cwd (which may be the checkout)
+  is never used as the user-session cwd.
 
 When `server` is configured the plugin also registers the MCP entry with
 `ctx.mcpManager.register(...)`. The registration belongs to this plugin's lifetime:
@@ -64,6 +93,28 @@ those to a general shared MCP row. A non-empty `LETHEMNESIS_WORKSPACE_DIR` or
 `LETHEMNESIS_PROJECT_ID` pin is required. Do not put credentials or private data in
 this patch example or in public evidence.
 
+### Startup preflight (before creating the session / sending the opening)
+
+Run the preflight with the **actual user-session directory** explicitly; do not
+omit `--session-cwd` or substitute this CLI's cwd:
+
+```powershell
+node '<lethemnesis-checkout>\integrations\dsh\host-guard\preflight.mjs' `
+  --session-cwd '<actual session cwd>' `
+  --data-dir '<data dir>' `
+  --workspace-dir '<registered project workspace>' `
+  --expected-project-id '<expected project id>'
+```
+
+The options default from `LETHEMNESIS_DATA_DIR`, `LETHEMNESIS_WORKSPACE_DIR` and
+`LETHEMNESIS_PROJECT_ID` when not passed. Exit 0 means the actual cwd, fixed
+binding and expected project agree through the registry; exit 1 means rejection
+(the caller must not start the main-verified entry or send the opening). Exit 2
+means usage error. This preflight is only half of the gate: the call-time check in
+the Host guard above is the enforcement that also covers a bypassed launcher or a
+changed session directory. A pure wrapper without the Host guard is not sufficient
+for H01.
+
 The guard prefix is derived from `server.serverName` (`mcp__<serverName>__`), so an
 aliased server name is guarded automatically. The optional `toolPrefixes` list appends
 extra prefixes when a site has more than one alias; only configure prefixes whose
@@ -80,7 +131,12 @@ Test with a fresh temp data directory and synthetic project only:
    `working_plan`; a `session_role=worker` / `is_background=1` contrast entry →
    `unavailable` for all writes whereas reads may still succeed;
 4. target project registered at a different workspace than the entry pin → `unbound`;
-5. remove/disable the bundle → the managed main entry disappears with the guard.
+5. from a registered B directory, with the entry fixed to A and target A (or B):
+   `WORKSPACE_BINDING_MISMATCH` before MCP and no new record/receipt in A or B;
+   unregistered/missing cwd and a changed session directory likewise deny;
+6. run `preflight.mjs --session-cwd` from A → exit 0; from B, an unregistered
+   directory, a missing cwd, or a wrong expected project → exit 1;
+7. remove/disable the bundle → the managed main entry disappears with the guard.
 
 ## Limits
 
@@ -94,3 +150,8 @@ Test with a fresh temp data directory and synthetic project only:
   `integrations/dsh.md` H02 notes); this bundle does not grant filesystem access.
 - Removing the bundle withdraws the managed entry; an HMR race under concurrent tool
   calls during reload has not been stress-tested.
+- Guard-only prefix mode (`toolPrefixes`, no `server`) retains the identity-only
+  check because it has no trusted workspace binding. It is not sufficient for the
+  H01 workspace gate; configure the managed `server` entry for project access.
+- The guard uses the Host's canonical real path and the trusted registry; it does
+  not infer project membership from prefixes or from an MCP process directory.

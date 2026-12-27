@@ -16,10 +16,17 @@
  * an MCP schema, a prompt, or a model-visible argument.
  */
 
+import fs from 'node:fs'
+import path from 'node:path'
+
 export const MAIN_SESSION_REQUIRED_MESSAGE =
   'MAIN_SESSION_REQUIRED: only a verified main session may write through this memory entry; subagents may read only.'
 export const MAIN_SESSION_REQUIRED_CODE = 'MAIN_SESSION_REQUIRED'
 export const MAIN_SESSION_REQUIRED_NAME = 'LethemnesisHostGuardError'
+export const WORKSPACE_BINDING_MISMATCH_CODE = 'WORKSPACE_BINDING_MISMATCH'
+export const WORKSPACE_BINDING_MISMATCH_NAME = 'LethemnesisWorkspaceGuardError'
+export const WORKSPACE_BINDING_MISMATCH_MESSAGE =
+  'WORKSPACE_BINDING_MISMATCH: the session working directory does not match the trusted project binding for this memory entry.'
 
 const DEFAULT_PREFIXES = ['mcp__lethemnesis__']
 const READ_OPERATIONS = new Set(['brief', 'search', 'get'])
@@ -30,6 +37,7 @@ const REQUIRED_SERVER_ENV = [
   'LETHEMNESIS_INSTANCE',
 ]
 const PIN_ENV = ['LETHEMNESIS_WORKSPACE_DIR', 'LETHEMNESIS_PROJECT_ID']
+const PATH_CONTROL_CHARS = /[\x00-\x1f\x7f]/
 
 /**
  * Return a trusted classification from a DSH Session header.
@@ -84,6 +92,177 @@ export function classifyAgentSession(agent) {
   return classifySessionHeader(header, agent.options?.subagentDepth, true)
 }
 
+function stripWindowsExtendedPrefix(value) {
+  if (process.platform !== 'win32') return value
+  if (value.startsWith('\\\\?\\UNC\\')) return '\\\\' + value.slice(8)
+  if (value.startsWith('\\\\?\\')) return value.slice(4)
+  return value
+}
+
+/**
+ * Resolve an existing path the same way the host file system sees it. A
+ * missing, relative or otherwise unresolvable path is never evidence.
+ *
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function canonicalExistingPath(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || PATH_CONTROL_CHARS.test(trimmed)) return null
+  if (!path.isAbsolute(trimmed)) return null
+  try {
+    const real = fs.realpathSync.native(trimmed)
+    const normalized = stripWindowsExtendedPrefix(real)
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Read the trusted project registry at call time, so an alias edit or a
+ * missing/corrupt registry can never be hidden behind a stale cache.
+ *
+ * @param {unknown} dataDir
+ * @returns {{ projectId: string, paths: string[] }[] | null}
+ */
+function readProjectRegistry(dataDir) {
+  if (typeof dataDir !== 'string') return null
+  const trimmed = dataDir.trim()
+  if (trimmed.length === 0 || !path.isAbsolute(trimmed)) return null
+  let parsed
+  try {
+    parsed = JSON.parse(fs.readFileSync(path.join(trimmed, 'registry.json'), 'utf8'))
+  } catch {
+    return null
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const rawProjects = parsed.projects
+  if (rawProjects === null || typeof rawProjects !== 'object' || Array.isArray(rawProjects)) return null
+  const projects = []
+  for (const [projectId, entry] of Object.entries(rawProjects)) {
+    if (projectId.length === 0 || entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null
+    if (!Array.isArray(entry.paths)) return null
+    // Clearing the last alias unbinds just this project.
+    if (entry.paths.length === 0) continue
+    const paths = []
+    for (const alias of entry.paths) {
+      if (typeof alias !== 'string' || alias.trim().length === 0) return null
+      paths.push(alias)
+    }
+    projects.push({ projectId, paths })
+  }
+  return projects
+}
+
+/**
+ * Map a working directory to exactly one registered project. Matching is by
+ * canonical real path against registered aliases only: no prefix, ancestor or
+ * basename inference is accepted. Multiple registered paths for the same
+ * project are aliases of that one project; paths belonging to different
+ * projects make the mapping ambiguous and therefore untrusted.
+ *
+ * @param {{ projectId: string, paths: string[] }[]} projects
+ * @param {unknown} rawPath
+ * @returns {string | null}
+ */
+function findUniqueProjectForPath(projects, rawPath) {
+  const actual = canonicalExistingPath(rawPath)
+  if (actual === null) return null
+  const ids = new Set()
+  for (const project of projects) {
+    for (const alias of project.paths) {
+      const registered = canonicalExistingPath(alias)
+      if (registered !== null && registered === actual) ids.add(project.projectId)
+    }
+  }
+  if (ids.size !== 1) return null
+  return [...ids][0]
+}
+
+/**
+ * @param {{ projectId: string, paths: string[] }[]} projects
+ * @param {{ workspaceDir?: unknown, projectId?: unknown }} policy
+ * @returns {string | null}
+ */
+function resolveFixedProjectId(projects, policy) {
+  const hasWorkspace = policy.workspaceDir !== undefined
+  const hasProject = policy.projectId !== undefined
+  if (!hasWorkspace && !hasProject) return null
+  if (hasWorkspace) {
+    const mapped = findUniqueProjectForPath(projects, policy.workspaceDir)
+    if (mapped === null) return null
+    if (hasProject && policy.projectId !== mapped) return null
+    return mapped
+  }
+  if (typeof policy.projectId !== 'string' || policy.projectId.length === 0) return null
+  return projects.some((project) => project.projectId === policy.projectId)
+    ? policy.projectId
+    : null
+}
+
+/**
+ * Extract the trusted workspace binding carried by the managed MCP entry.
+ *
+ * @param {Record<string, string> | undefined} env
+ * @returns {{ dataDir: string | undefined, workspaceDir?: string, projectId?: string } | undefined}
+ */
+export function resolveWorkspacePolicy(env) {
+  if (env === null || typeof env !== 'object') return undefined
+  return {
+    dataDir: env.LETHEMNESIS_DATA_DIR,
+    ...(typeof env.LETHEMNESIS_WORKSPACE_DIR === 'string'
+      ? { workspaceDir: env.LETHEMNESIS_WORKSPACE_DIR }
+      : {}),
+    ...(typeof env.LETHEMNESIS_PROJECT_ID === 'string'
+      ? { projectId: env.LETHEMNESIS_PROJECT_ID }
+      : {}),
+  }
+}
+
+/**
+ * Preflight and per-call workspace check against the trusted project registry.
+ *
+ * - fixed workspace path: canonical real path must map (via the registry) to
+ *   the fixed project; an optional explicit projectId must agree with it;
+ * - explicit projectId only: the session directory must map to that project;
+ * - the session directory must map to exactly one registered project and equal
+ *   the fixed (and optional expected) project;
+ * - missing, relative, nonexistent or ambiguous paths, a missing/corrupt
+ *   registry, a changed directory, prefix-only matches and unregistered paths
+ *   all fail closed.
+ *
+ * @param {{ dataDir?: unknown, workspaceDir?: unknown, projectId?: unknown, sessionCwd?: unknown, expectedProjectId?: string }} input
+ * @returns {{ ok: true, actualProjectId: string, fixedProjectId: string, expectedProjectId?: string }
+ *   | { ok: false, code: string, message: string, detail: string }}
+ */
+export function preflightWorkspace(input) {
+  const fail = (detail) => ({
+    ok: false,
+    code: WORKSPACE_BINDING_MISMATCH_CODE,
+    message: WORKSPACE_BINDING_MISMATCH_MESSAGE,
+    detail,
+  })
+  if (input === null || typeof input !== 'object') return fail('invalid workspace preflight input')
+  const projects = readProjectRegistry(input.dataDir)
+  if (projects === null) return fail('trusted project registry is unavailable')
+  const fixedProjectId = resolveFixedProjectId(projects, input)
+  if (fixedProjectId === null) return fail('fixed workspace/project binding cannot be resolved')
+  const actualProjectId = findUniqueProjectForPath(projects, input.sessionCwd)
+  if (actualProjectId === null) return fail('session working directory cannot be mapped to one registered project')
+  if (actualProjectId !== fixedProjectId) return fail('session working directory maps to a different project than the fixed binding')
+  if (input.expectedProjectId !== undefined && input.expectedProjectId !== actualProjectId) {
+    return fail('session working directory maps to a different project than the expected project')
+  }
+  return {
+    ok: true,
+    actualProjectId,
+    fixedProjectId,
+    ...(input.expectedProjectId !== undefined ? { expectedProjectId: input.expectedProjectId } : {}),
+  }
+}
+
 /**
  * @param {unknown} config
  * @returns {string[]}
@@ -132,22 +311,38 @@ export function toolAccess(operation) {
  *
  * @param {{ name: string, agent?: { session?: { header?: unknown } } }} execution
  * @param {readonly string[]} prefixes
+ * @param {{ dataDir?: string, workspaceDir?: string, projectId?: string }} [workspacePolicy]
  * @returns {{ allow: boolean, reason?: string, code?: string, name?: string, sessionKind: string } | undefined}
  */
-export function evaluateToolCall(execution, prefixes) {
+export function evaluateToolCall(execution, prefixes, workspacePolicy) {
   const matched = matchGuardedTool(execution.name, prefixes)
   if (!matched) return undefined
   const sessionKind = classifyAgentSession(execution.agent)
   const access = toolAccess(matched.operation)
-  if (access === 'read') return { allow: true, sessionKind }
-  if (sessionKind === 'main') return { allow: true, sessionKind }
-  return {
-    allow: false,
-    sessionKind,
-    reason: MAIN_SESSION_REQUIRED_MESSAGE,
-    code: MAIN_SESSION_REQUIRED_CODE,
-    name: MAIN_SESSION_REQUIRED_NAME,
+  if (access === 'write' && sessionKind !== 'main') {
+    return {
+      allow: false,
+      sessionKind,
+      reason: MAIN_SESSION_REQUIRED_MESSAGE,
+      code: MAIN_SESSION_REQUIRED_CODE,
+      name: MAIN_SESSION_REQUIRED_NAME,
+    }
   }
+  if (workspacePolicy !== undefined) {
+    const header = execution.agent?.session?.header
+    const headerObject = header !== null && typeof header === 'object' ? header : {}
+    const checked = preflightWorkspace({ ...workspacePolicy, sessionCwd: headerObject.cwd })
+    if (!checked.ok) {
+      return {
+        allow: false,
+        sessionKind,
+        reason: WORKSPACE_BINDING_MISMATCH_MESSAGE,
+        code: WORKSPACE_BINDING_MISMATCH_CODE,
+        name: WORKSPACE_BINDING_MISMATCH_NAME,
+      }
+    }
+  }
+  return { allow: true, sessionKind }
 }
 
 /**
@@ -215,7 +410,7 @@ export function parseServerConfig(raw) {
  * Resolve both guard prefixes and an optional managed MCP entry from plugin config.
  *
  * @param {unknown} config
- * @returns {{ prefixes: string[], server?: { serverName: string, prefix: string, options: { transport: 'stdio', command: string, args: string[], env: Record<string, string>, cwd?: string } } }}
+ * @returns {{ prefixes: string[], server?: { serverName: string, prefix: string, options: { transport: 'stdio', command: string, args: string[], env: Record<string, string>, cwd?: string } }, workspacePolicy?: { dataDir?: string, workspaceDir?: string, projectId?: string } }}
  */
 export function resolveHostGuardConfig(config) {
   const hasPrefixes = config && typeof config === 'object' && config.toolPrefixes !== undefined
@@ -227,7 +422,12 @@ export function resolveHostGuardConfig(config) {
     if (!prefixes.includes(server.prefix)) prefixes = [server.prefix, ...prefixes]
   }
   if (prefixes.length === 0) prefixes = [...DEFAULT_PREFIXES]
-  return { prefixes, ...(server !== undefined ? { server } : {}) }
+  const workspacePolicy = server !== undefined ? resolveWorkspacePolicy(server.options.env) : undefined
+  return {
+    prefixes,
+    ...(server !== undefined ? { server } : {}),
+    ...(workspacePolicy !== undefined ? { workspacePolicy } : {}),
+  }
 }
 
 /**
@@ -242,20 +442,25 @@ export function resolveHostGuardConfig(config) {
 export function apply(ctx, config) {
   const resolved = resolveHostGuardConfig(config)
   const prefixes = resolved.prefixes
+  const workspacePolicy = resolved.workspacePolicy
   ctx.tools.guard((execution) => {
     let decision
     try {
-      decision = evaluateToolCall(execution, prefixes)
+      decision = evaluateToolCall(execution, prefixes, workspacePolicy)
     } catch {
       return {
         reason: 'MAIN_SESSION_REQUIRED: the Host guard could not verify this session.',
         info: { name: MAIN_SESSION_REQUIRED_NAME, code: MAIN_SESSION_REQUIRED_CODE },
       }
     }
-    if (decision === undefined || decision.allow) return undefined
+    if (decision === undefined) return undefined
+    if (decision.allow) return undefined
     return {
-      reason: MAIN_SESSION_REQUIRED_MESSAGE,
-      info: { name: MAIN_SESSION_REQUIRED_NAME, code: MAIN_SESSION_REQUIRED_CODE },
+      reason: decision.reason ?? MAIN_SESSION_REQUIRED_MESSAGE,
+      info: {
+        name: decision.name ?? MAIN_SESSION_REQUIRED_NAME,
+        code: decision.code ?? MAIN_SESSION_REQUIRED_CODE,
+      },
     }
   })
   if (resolved.server !== undefined) {

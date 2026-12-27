@@ -1,5 +1,8 @@
 # 0003 — DSH main-session guard and managed entry
 
+> Workspace-binding follow-up: see [0004](0004-dsh-workspace-binding.md). The
+> main-session rules here remain in force and the workspace check is additional.
+
 Proposed for D2 review after a live DSH Desktop `0.3.0-rc.5` check on the PR #3
 branch after merging `origin/dev@571a5772e8ea95711c5acac537a6c2034bf7caee` and
 resolving `mcp/stdio.ts` to the integrated dev entry.
