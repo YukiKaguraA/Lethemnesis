@@ -1,0 +1,51 @@
+{
+  "schema_version": "0.1.5",
+  "generator": {
+    "name": "lethemnesis-portable-fixture",
+    "version": "0.1.5"
+  },
+  "exported_at": "2026-12-26T00:00:00Z",
+  "scopes": {
+    "global": false,
+    "project_ids": [
+      "lake-42"
+    ],
+    "personal_actor_ids": []
+  },
+  "member": {
+    "path": "payload.json",
+    "bytes": 40190,
+    "sha256": "7014d403f5f3113ddb19ee43f4600f531bde1a0a3a40c9e42a9c182fd9db830f"
+  },
+  "partitions": [
+    {
+      "partition_key": {
+        "space": "project",
+        "project_id": "lake-42"
+      },
+      "partition_rev": 16,
+      "record_versions": 9,
+      "record_statuses": {
+        "normal": 3,
+        "confirmed": 2,
+        "superseded": 3,
+        "withdrawn": 1
+      },
+      "proposal_statuses": {
+        "pending": 1,
+        "approved": 4,
+        "rejected": 1
+      },
+      "operations": 7,
+      "owner_actions": 8,
+      "pin_events": 2
+    }
+  ],
+  "missing": [],
+  "excluded": [
+    "local_mappings",
+    "live_urls",
+    "caches"
+  ],
+  "requires_rebinding": true
+}

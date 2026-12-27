@@ -1,0 +1,1117 @@
+{
+  "schema_version": "0.1.5",
+  "exported_at": "2026-12-26T00:00:00Z",
+  "scopes": {
+    "global": false,
+    "project_ids": [
+      "lake-42"
+    ],
+    "personal_actor_ids": []
+  },
+  "projects": [
+    {
+      "project_id": "lake-42",
+      "display_name": "合成交接样本 lake-42"
+    }
+  ],
+  "partitions": {
+    "projects": {
+      "lake-42": {
+        "schema_version": "0.1.5",
+        "space": "project",
+        "project_id": "lake-42",
+        "partition_rev": 16,
+        "next_record_seq": 5,
+        "next_proposal_seq": 7,
+        "records": [
+          {
+            "id": "D1",
+            "rev": 1,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "decision",
+            "stage": "planned",
+            "status": "superseded",
+            "topic": "storage.format",
+            "conditions": {
+              "build": "42",
+              "environment": "test"
+            },
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{\"build\":\"42\",\"environment\":\"test\"},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"storage.format\"}",
+            "text": "测试规范初版采用格式 A",
+            "basis": "合成规范基线 S-1",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "S-1"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T10:00:00Z",
+            "updated_at": "2026-12-25T10:20:00Z",
+            "operation_id": "seed:D1@1",
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成规范基线 S-1",
+                "root_source_ids": [
+                  "S-1"
+                ],
+                "timestamp": "2026-12-25T10:00:00Z"
+              }
+            ],
+            "confirmed_at": "2026-12-25T10:00:00Z",
+            "reviewer": "synthetic-owner",
+            "superseded_by": {
+              "id": "D1",
+              "rev": 2
+            },
+            "superseded_at": "2026-12-25T10:20:00Z",
+            "supersede_reason": "分离清单规范 S-2 获批生效"
+          },
+          {
+            "id": "D1",
+            "rev": 2,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "decision",
+            "stage": "planned",
+            "status": "confirmed",
+            "topic": "storage.format",
+            "conditions": {
+              "build": "42",
+              "environment": "test"
+            },
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{\"build\":\"42\",\"environment\":\"test\"},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"storage.format\"}",
+            "text": "测试规范升级采用分离清单格式 C",
+            "basis": "合成评审结论 S-2",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "S-2"
+            ],
+            "replaces": {
+              "id": "D1",
+              "rev": 1
+            },
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T10:15:00Z",
+            "updated_at": "2026-12-25T10:20:00Z",
+            "operation_id": "op-propose-d1-v2",
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成评审结论 S-2",
+                "root_source_ids": [
+                  "S-2"
+                ],
+                "timestamp": "2026-12-25T10:15:00Z"
+              }
+            ],
+            "proposal_id": "P5",
+            "confirmed_at": "2026-12-25T10:20:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "分离清单规范 S-2 获批生效"
+          },
+          {
+            "id": "D2",
+            "rev": 1,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "decision",
+            "stage": "planned",
+            "status": "superseded",
+            "topic": "budget.page",
+            "conditions": {},
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"budget.page\"}",
+            "text": "单页查询预算暂按字节上限执行",
+            "basis": "合成草案依据 B-1",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "B-1"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T10:05:00Z",
+            "updated_at": "2026-12-25T13:05:00Z",
+            "operation_id": "seed:D2@1",
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成草案依据 B-1",
+                "root_source_ids": [
+                  "B-1"
+                ],
+                "timestamp": "2026-12-25T10:05:00Z"
+              }
+            ],
+            "confirmed_at": "2026-12-25T10:05:00Z",
+            "reviewer": "synthetic-owner",
+            "superseded_by": {
+              "id": "D2",
+              "rev": 2
+            },
+            "superseded_at": "2026-12-25T13:05:00Z",
+            "supersede_reason": "主人发起更正并补充码点双上限依据 B-2"
+          },
+          {
+            "id": "D2",
+            "rev": 2,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "decision",
+            "stage": "planned",
+            "status": "confirmed",
+            "topic": "budget.page",
+            "conditions": {},
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"budget.page\"}",
+            "text": "单页查询预算按 12000 字节与 7500 码点双上限执行",
+            "basis": "合成组件复核报告 B-2",
+            "supporting_bases": [
+              "合成草案依据 B-1"
+            ],
+            "root_source_ids": [
+              "B-1",
+              "B-2"
+            ],
+            "replaces": {
+              "id": "D2",
+              "rev": 1
+            },
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T13:00:00Z",
+            "updated_at": "2026-12-25T13:05:00Z",
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成草案依据 B-1",
+                "root_source_ids": [
+                  "B-1"
+                ],
+                "timestamp": "2026-12-25T10:05:00Z"
+              }
+            ],
+            "proposal_id": "P4",
+            "owner_edit": true,
+            "owner_patch": {
+              "text": "单页查询预算按 12000 字节与 7500 码点双上限执行",
+              "basis": "合成组件复核报告 B-2",
+              "root_source_ids": [
+                "B-2"
+              ]
+            },
+            "owner_action_id": "W5",
+            "confirmed_at": "2026-12-25T13:05:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "批准主人更正候选 P4"
+          },
+          {
+            "id": "R1",
+            "rev": 1,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "working_plan",
+            "stage": "general",
+            "status": "normal",
+            "topic": "storage.format",
+            "conditions": {
+              "build": "42",
+              "environment": "test"
+            },
+            "text": "按初版格式 A 核对测试机导入脚本",
+            "next_step": "核对新决定 D1@2 后切换验证样本",
+            "basis": "合成交接记录 W-1",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "W-1"
+            ],
+            "based_on": [
+              {
+                "id": "D1",
+                "rev": 1
+              }
+            ],
+            "change_reason": "依据初版决定 D1@1 启动测试机核验",
+            "actor_id": "fixture-b",
+            "host": "agy",
+            "instance": "fixture-agy",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T10:10:00Z",
+            "updated_at": "2026-12-25T10:10:00Z",
+            "operation_id": "op-plan-r1",
+            "contributors": [
+              {
+                "actor_id": "fixture-b",
+                "host": "agy",
+                "instance": "fixture-agy",
+                "producer": "agent_direct",
+                "basis": "合成交接记录 W-1",
+                "root_source_ids": [
+                  "W-1"
+                ],
+                "timestamp": "2026-12-25T10:10:00Z"
+              }
+            ]
+          },
+          {
+            "id": "R2",
+            "rev": 1,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "working_plan",
+            "stage": "general",
+            "status": "normal",
+            "topic": "storage.format",
+            "conditions": {
+              "build": "43",
+              "environment": "staging"
+            },
+            "text": "在预发布构建 43 验证分离清单格式 C 恢复",
+            "next_step": "完成空目录重绑与摘要复核",
+            "basis": "合成交接记录 W-2",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "W-2"
+            ],
+            "based_on": [
+              {
+                "id": "D1",
+                "rev": 2
+              }
+            ],
+            "change_reason": "依据最新决定 D1@2 建立预发布验证方案",
+            "valid_until": "2027-06-01T00:00:00Z",
+            "actor_id": "fixture-c",
+            "host": "dsh",
+            "instance": "fixture-dsh",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T10:30:00Z",
+            "updated_at": "2026-12-25T10:30:00Z",
+            "operation_id": "op-plan-r2",
+            "contributors": [
+              {
+                "actor_id": "fixture-c",
+                "host": "dsh",
+                "instance": "fixture-dsh",
+                "producer": "agent_direct",
+                "basis": "合成交接记录 W-2",
+                "root_source_ids": [
+                  "W-2"
+                ],
+                "timestamp": "2026-12-25T10:30:00Z"
+              }
+            ]
+          },
+          {
+            "id": "R3",
+            "rev": 1,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "decision",
+            "stage": "planned",
+            "status": "withdrawn",
+            "topic": "safe.filter",
+            "conditions": {},
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"safe.filter\"}",
+            "text": "筛选无词条参数时保留空匹配兜底",
+            "basis": "合成试验报告 F-1",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "F-1"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T12:15:00Z",
+            "updated_at": "2026-12-25T12:30:00Z",
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成试验报告 F-1",
+                "root_source_ids": [
+                  "F-1"
+                ],
+                "timestamp": "2026-12-25T12:00:00Z"
+              }
+            ],
+            "proposal_id": "P2",
+            "confirmed_at": "2026-12-25T12:15:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "重开后首次批准",
+            "withdrawn_at": "2026-12-25T12:30:00Z",
+            "withdrawn_by": "synthetic-owner",
+            "withdrawn_reason": "复核发现空匹配需显式报错，撤回误批决定",
+            "withdrawal_proposal_id": "P3"
+          },
+          {
+            "id": "R4",
+            "rev": 1,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "working_plan",
+            "stage": "general",
+            "status": "superseded",
+            "topic": "legacy.compat",
+            "conditions": {},
+            "text": "核对旧 0.1 导出包在独立读档器中的标准输入兼容",
+            "next_step": "补跑种子记录回查",
+            "basis": "合成兼容清单 L-1",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "L-1"
+            ],
+            "based_on": [],
+            "change_reason": "启动旧包只读兼容核查",
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T11:00:00Z",
+            "updated_at": "2026-12-25T11:20:00Z",
+            "operation_id": "op-plan-r4-v1",
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成兼容清单 L-1",
+                "root_source_ids": [
+                  "L-1"
+                ],
+                "timestamp": "2026-12-25T11:00:00Z"
+              }
+            ],
+            "superseded_by": {
+              "id": "R4",
+              "rev": 2
+            },
+            "superseded_at": "2026-12-25T11:20:00Z",
+            "supersede_reason": "跨端复核通过，正式结案本工作方案链"
+          },
+          {
+            "id": "R4",
+            "rev": 2,
+            "space": "project",
+            "project_id": "lake-42",
+            "kind": "working_plan",
+            "stage": "general",
+            "status": "normal",
+            "topic": "legacy.compat",
+            "conditions": {},
+            "text": "旧 0.1 导出包标准输入兼容与种子回查已全部确认",
+            "basis": "合成兼容回执 L-2",
+            "supporting_bases": [],
+            "root_source_ids": [
+              "L-2"
+            ],
+            "based_on": [],
+            "change_reason": "跨端复核通过，正式结案本工作方案链",
+            "plan_action": "conclude",
+            "plan_closed": true,
+            "replaces": {
+              "id": "R4",
+              "rev": 1
+            },
+            "actor_id": "fixture-b",
+            "host": "agy",
+            "instance": "fixture-agy",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T11:20:00Z",
+            "updated_at": "2026-12-25T11:20:00Z",
+            "operation_id": "op-plan-r4-v2",
+            "contributors": [
+              {
+                "actor_id": "fixture-b",
+                "host": "agy",
+                "instance": "fixture-agy",
+                "producer": "agent_direct",
+                "basis": "合成兼容回执 L-2",
+                "root_source_ids": [
+                  "L-2"
+                ],
+                "timestamp": "2026-12-25T11:20:00Z"
+              }
+            ]
+          }
+        ],
+        "proposals": [
+          {
+            "id": "P1",
+            "candidate_rev": 1,
+            "status": "rejected",
+            "origin": "agent_propose",
+            "reopened_as_proposal_id": "P2",
+            "space": "project",
+            "project_id": "lake-42",
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"safe.filter\"}",
+            "change": {
+              "kind": "decision",
+              "stage": "planned",
+              "topic": "safe.filter",
+              "text": "筛选无词条参数时保留空匹配兜底",
+              "basis": "合成试验报告 F-1",
+              "root_source_ids": [
+                "F-1"
+              ]
+            },
+            "scope_upgraded": false,
+            "reasons": [
+              "decision_change"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "operation_id": "op-propose-p1",
+            "created_at": "2026-12-25T12:00:00Z",
+            "updated_at": "2026-12-25T12:05:00Z",
+            "supporting_bases": [],
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成试验报告 F-1",
+                "root_source_ids": [
+                  "F-1"
+                ],
+                "timestamp": "2026-12-25T12:00:00Z"
+              }
+            ],
+            "reviewed_at": "2026-12-25T12:05:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "初次误点驳回"
+          },
+          {
+            "id": "P2",
+            "candidate_rev": 1,
+            "status": "approved",
+            "origin": "owner_reopen",
+            "reopened_from": {
+              "proposal_id": "P1",
+              "candidate_rev": 1
+            },
+            "owner_action_id": "W1",
+            "owner_initiated_by": "synthetic-owner",
+            "owner_initiated_at": "2026-12-25T12:10:00Z",
+            "owner_reason": "误点驳回，重新送审",
+            "space": "project",
+            "project_id": "lake-42",
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"safe.filter\"}",
+            "change": {
+              "kind": "decision",
+              "stage": "planned",
+              "topic": "safe.filter",
+              "text": "筛选无词条参数时保留空匹配兜底",
+              "basis": "合成试验报告 F-1",
+              "root_source_ids": [
+                "F-1"
+              ]
+            },
+            "scope_upgraded": false,
+            "reasons": [
+              "decision_change"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T12:10:00Z",
+            "updated_at": "2026-12-25T12:15:00Z",
+            "supporting_bases": [],
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成试验报告 F-1",
+                "root_source_ids": [
+                  "F-1"
+                ],
+                "timestamp": "2026-12-25T12:00:00Z"
+              }
+            ],
+            "reviewed_at": "2026-12-25T12:15:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "重开后首次批准",
+            "resulting_record_id": "R3",
+            "resulting_rev": 1
+          },
+          {
+            "id": "P3",
+            "candidate_rev": 1,
+            "status": "approved",
+            "origin": "owner_withdraw",
+            "corrected_from": {
+              "id": "R3",
+              "rev": 1,
+              "proposal_id": "P2"
+            },
+            "owner_action_id": "W4",
+            "owner_initiated_by": "synthetic-owner",
+            "owner_initiated_at": "2026-12-25T12:30:00Z",
+            "owner_reason": "复核发现空匹配需显式报错，撤回误批决定",
+            "space": "project",
+            "project_id": "lake-42",
+            "target_record_id": "R3",
+            "target_expected_rev": 1,
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"safe.filter\"}",
+            "change": {
+              "kind": "decision",
+              "stage": "planned",
+              "topic": "safe.filter",
+              "text": "撤回空匹配兜底决定，无词条指定匹配方式须显式拒绝",
+              "basis": "合成复核报告 F-2",
+              "root_source_ids": [
+                "F-1"
+              ],
+              "replaces": {
+                "id": "R3",
+                "rev": 1
+              },
+              "action": "withdraw"
+            },
+            "scope_upgraded": false,
+            "reasons": [
+              "decision_change",
+              "formal_revision"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T12:30:00Z",
+            "updated_at": "2026-12-25T12:30:00Z",
+            "supporting_bases": [],
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成复核报告 F-2",
+                "root_source_ids": [
+                  "F-1"
+                ],
+                "timestamp": "2026-12-25T12:30:00Z"
+              }
+            ],
+            "reviewed_at": "2026-12-25T12:30:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "复核发现空匹配需显式报错，撤回误批决定",
+            "resulting_record_id": "R3",
+            "resulting_rev": 1
+          },
+          {
+            "id": "P4",
+            "candidate_rev": 1,
+            "status": "approved",
+            "origin": "owner_correct",
+            "corrected_from": {
+              "id": "D2",
+              "rev": 1
+            },
+            "owner_action_id": "W5",
+            "owner_initiated_by": "synthetic-owner",
+            "owner_initiated_at": "2026-12-25T13:00:00Z",
+            "owner_reason": "补充码点双计边界",
+            "owner_edit": true,
+            "owner_patch": {
+              "text": "单页查询预算按 12000 字节与 7500 码点双上限执行",
+              "basis": "合成组件复核报告 B-2",
+              "root_source_ids": [
+                "B-2"
+              ]
+            },
+            "space": "project",
+            "project_id": "lake-42",
+            "target_record_id": "D2",
+            "target_expected_rev": 1,
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"budget.page\"}",
+            "change": {
+              "kind": "decision",
+              "stage": "planned",
+              "topic": "budget.page",
+              "conditions": {},
+              "text": "单页查询预算按 12000 字节与 7500 码点双上限执行",
+              "basis": "合成组件复核报告 B-2",
+              "root_source_ids": [
+                "B-1",
+                "B-2"
+              ],
+              "replaces": {
+                "id": "D2",
+                "rev": 1
+              }
+            },
+            "scope_upgraded": false,
+            "reasons": [
+              "decision_change",
+              "formal_revision"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "created_at": "2026-12-25T13:00:00Z",
+            "updated_at": "2026-12-25T13:05:00Z",
+            "supporting_bases": [
+              "合成草案依据 B-1"
+            ],
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成草案依据 B-1",
+                "root_source_ids": [
+                  "B-1"
+                ],
+                "timestamp": "2026-12-25T10:05:00Z"
+              }
+            ],
+            "reviewed_at": "2026-12-25T13:05:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "批准主人更正候选 P4",
+            "resulting_record_id": "D2",
+            "resulting_rev": 2
+          },
+          {
+            "id": "P5",
+            "candidate_rev": 1,
+            "status": "approved",
+            "origin": "agent_propose",
+            "space": "project",
+            "project_id": "lake-42",
+            "target_record_id": "D1",
+            "target_expected_rev": 1,
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{\"build\":\"42\",\"environment\":\"test\"},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"storage.format\"}",
+            "change": {
+              "kind": "decision",
+              "stage": "planned",
+              "topic": "storage.format",
+              "conditions": {
+                "build": "42",
+                "environment": "test"
+              },
+              "text": "测试规范升级采用分离清单格式 C",
+              "basis": "合成评审结论 S-2",
+              "root_source_ids": [
+                "S-2"
+              ],
+              "replaces": {
+                "id": "D1",
+                "rev": 1
+              }
+            },
+            "scope_upgraded": false,
+            "reasons": [
+              "decision_change",
+              "formal_revision"
+            ],
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "producer": "agent_direct",
+            "operation_id": "op-propose-d1-v2",
+            "created_at": "2026-12-25T10:15:00Z",
+            "updated_at": "2026-12-25T10:20:00Z",
+            "supporting_bases": [],
+            "contributors": [
+              {
+                "actor_id": "fixture-a",
+                "host": "codex",
+                "instance": "fixture-codex",
+                "producer": "agent_direct",
+                "basis": "合成评审结论 S-2",
+                "root_source_ids": [
+                  "S-2"
+                ],
+                "timestamp": "2026-12-25T10:15:00Z"
+              }
+            ],
+            "reviewed_at": "2026-12-25T10:20:00Z",
+            "reviewer": "synthetic-owner",
+            "review_note": "分离清单规范 S-2 获批生效",
+            "resulting_record_id": "D1",
+            "resulting_rev": 2
+          },
+          {
+            "id": "P6",
+            "candidate_rev": 1,
+            "status": "pending",
+            "origin": "agent_propose",
+            "space": "project",
+            "project_id": "lake-42",
+            "conclusion_category": "decision",
+            "conclusion_key": "{\"conclusion_category\":\"decision\",\"conditions\":{},\"project_id\":\"lake-42\",\"space\":\"project\",\"topic\":\"cursor.ttl\"}",
+            "change": {
+              "kind": "decision",
+              "stage": "planned",
+              "topic": "cursor.ttl",
+              "text": "分页游标跨快照变更统一返回 stale_cursor 并提示从首页重读",
+              "basis": "合成游标规范 C-1",
+              "root_source_ids": [
+                "C-1"
+              ]
+            },
+            "scope_upgraded": false,
+            "reasons": [
+              "decision_change"
+            ],
+            "actor_id": "fixture-c",
+            "host": "dsh",
+            "instance": "fixture-dsh",
+            "producer": "agent_direct",
+            "operation_id": "op-propose-p6",
+            "created_at": "2026-12-25T14:00:00Z",
+            "updated_at": "2026-12-25T14:00:00Z",
+            "supporting_bases": [],
+            "contributors": [
+              {
+                "actor_id": "fixture-c",
+                "host": "dsh",
+                "instance": "fixture-dsh",
+                "producer": "agent_direct",
+                "basis": "合成游标规范 C-1",
+                "root_source_ids": [
+                  "C-1"
+                ],
+                "timestamp": "2026-12-25T14:00:00Z"
+              }
+            ]
+          }
+        ],
+        "operations": {
+          "[\"fixture-b\",\"agy\",\"fixture-agy\",\"op-plan-r1\"]": {
+            "operation_id": "op-plan-r1",
+            "actor_id": "fixture-b",
+            "host": "agy",
+            "instance": "fixture-agy",
+            "recorded_at": "2026-12-25T10:10:00Z",
+            "payload_hash": "7d7a72bcb48786ef0e1403c9c77e4315ad85b850a7df90e6aad515aa28608e6c",
+            "result": {
+              "status": "recorded",
+              "id": "R1",
+              "rev": 1,
+              "reasons": []
+            }
+          },
+          "[\"fixture-a\",\"codex\",\"fixture-codex\",\"op-propose-d1-v2\"]": {
+            "operation_id": "op-propose-d1-v2",
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "recorded_at": "2026-12-25T10:15:00Z",
+            "payload_hash": "c9ae2311674bb340dec344f5f8f39cea2db934c107060d8f2eccaafa4dba5df5",
+            "result": {
+              "status": "pending",
+              "id": "P5",
+              "candidate_rev": 1,
+              "reasons": [
+                "decision_change",
+                "formal_revision"
+              ]
+            }
+          },
+          "[\"fixture-c\",\"dsh\",\"fixture-dsh\",\"op-plan-r2\"]": {
+            "operation_id": "op-plan-r2",
+            "actor_id": "fixture-c",
+            "host": "dsh",
+            "instance": "fixture-dsh",
+            "recorded_at": "2026-12-25T10:30:00Z",
+            "payload_hash": "971183ffe4bc20964ba4b2ec5b1fc69cd56d04540bed34fc79db90cc7ececeb2",
+            "result": {
+              "status": "recorded",
+              "id": "R2",
+              "rev": 1,
+              "reasons": []
+            }
+          },
+          "[\"fixture-a\",\"codex\",\"fixture-codex\",\"op-plan-r4-v1\"]": {
+            "operation_id": "op-plan-r4-v1",
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "recorded_at": "2026-12-25T11:00:00Z",
+            "payload_hash": "31d6cec2fcdaecb7bf627373af441ce6965f53a437ed93ed29fd8d5cefddc4d0",
+            "result": {
+              "status": "recorded",
+              "id": "R4",
+              "rev": 1,
+              "reasons": []
+            }
+          },
+          "[\"fixture-b\",\"agy\",\"fixture-agy\",\"op-plan-r4-v2\"]": {
+            "operation_id": "op-plan-r4-v2",
+            "actor_id": "fixture-b",
+            "host": "agy",
+            "instance": "fixture-agy",
+            "recorded_at": "2026-12-25T11:20:00Z",
+            "payload_hash": "91a16aa18bf7e9f82e2c99a706ee46acf5ea640f10c0f12188daa2e8505408bd",
+            "result": {
+              "status": "recorded",
+              "id": "R4",
+              "rev": 2,
+              "reasons": []
+            }
+          },
+          "[\"fixture-a\",\"codex\",\"fixture-codex\",\"op-propose-p1\"]": {
+            "operation_id": "op-propose-p1",
+            "actor_id": "fixture-a",
+            "host": "codex",
+            "instance": "fixture-codex",
+            "recorded_at": "2026-12-25T12:00:00Z",
+            "payload_hash": "4d0b069e8198e6140358d2ca583681e8e0e2021c683ecae43daecbfd5f31d626",
+            "result": {
+              "status": "pending",
+              "id": "P1",
+              "candidate_rev": 1,
+              "reasons": [
+                "decision_change"
+              ]
+            }
+          },
+          "[\"fixture-c\",\"dsh\",\"fixture-dsh\",\"op-propose-p6\"]": {
+            "operation_id": "op-propose-p6",
+            "actor_id": "fixture-c",
+            "host": "dsh",
+            "instance": "fixture-dsh",
+            "recorded_at": "2026-12-25T14:00:00Z",
+            "payload_hash": "015cd784c1df0f9ed57116bd0520524717fa3ad2985cea5c22220ab2c648a655",
+            "result": {
+              "status": "pending",
+              "id": "P6",
+              "candidate_rev": 1,
+              "reasons": [
+                "decision_change"
+              ]
+            }
+          }
+        },
+        "owner_actions": {
+          "[\"synthetic-owner\",\"owner-op-approve-p5\"]": {
+            "owner_action_id": "W0",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-approve-p5",
+            "action": "approve",
+            "recorded_at": "2026-12-25T10:20:00Z",
+            "reason": "分离清单规范 S-2 获批生效",
+            "payload_hash": "8412f6fd7867d27d9f21703f5a57177e1161448563fd32889b18a93cdf7c8e10",
+            "proposal_id": "P5",
+            "target": {
+              "id": "D1",
+              "rev": 2
+            },
+            "committed_partition_rev": 4,
+            "result": {
+              "outcome": "approved",
+              "proposal_id": "P5",
+              "record_id": "D1",
+              "record_rev": 2
+            }
+          },
+          "[\"synthetic-owner\",\"owner-op-reject-p1\"]": {
+            "owner_action_id": "W0R",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-reject-p1",
+            "action": "reject",
+            "recorded_at": "2026-12-25T12:05:00Z",
+            "reason": "初次误点驳回",
+            "payload_hash": "6ce392975bb475fc1698a6138ef90a68d5f4c99f7accd0e22a92ee185bffe627",
+            "proposal_id": "P1",
+            "committed_partition_rev": 9,
+            "result": {
+              "outcome": "rejected",
+              "proposal_id": "P1"
+            }
+          },
+          "[\"synthetic-owner\",\"owner-op-reopen-p1\"]": {
+            "owner_action_id": "W1",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-reopen-p1",
+            "action": "reopen",
+            "recorded_at": "2026-12-25T12:10:00Z",
+            "reason": "误点驳回，重新送审",
+            "payload_hash": "ae2615f036e1c4140fa9cc4609d35d6c5f9a99ee07a8ecc6a6631f5bf2a5878b",
+            "proposal_id": "P2",
+            "target": {
+              "proposal_id": "P1",
+              "candidate_rev": 1
+            },
+            "committed_partition_rev": 10,
+            "result": {
+              "action": "reopen",
+              "reopened_from": "P1",
+              "proposal_id": "P2",
+              "status": "pending"
+            }
+          },
+          "[\"synthetic-owner\",\"owner-op-approve-p2\"]": {
+            "owner_action_id": "W2",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-approve-p2",
+            "action": "approve",
+            "recorded_at": "2026-12-25T12:15:00Z",
+            "reason": "重开后首次批准",
+            "payload_hash": "6a889e9bc594885c7bb989751d8548d4348d06c1783932694f40fd224fcdcb04",
+            "proposal_id": "P2",
+            "target": {
+              "id": "R3",
+              "rev": 1
+            },
+            "committed_partition_rev": 11,
+            "result": {
+              "outcome": "approved",
+              "proposal_id": "P2",
+              "record_id": "R3",
+              "record_rev": 1
+            }
+          },
+          "[\"synthetic-owner\",\"owner-op-pin-r3\"]": {
+            "owner_action_id": "W3",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-pin-r3",
+            "action": "pin",
+            "recorded_at": "2026-12-25T12:20:00Z",
+            "payload_hash": "fc288ff08b84d106c8967bcc317628ca7ac2adabf8affd9b0dda6f7b856f5271",
+            "target": {
+              "id": "R3",
+              "rev": 1
+            },
+            "committed_partition_rev": 12,
+            "result": {
+              "action": "pin",
+              "pinned": {
+                "id": "R3",
+                "rev": 1
+              }
+            }
+          },
+          "[\"synthetic-owner\",\"owner-op-withdraw-r3\"]": {
+            "owner_action_id": "W4",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-withdraw-r3",
+            "action": "withdraw",
+            "recorded_at": "2026-12-25T12:30:00Z",
+            "reason": "复核发现空匹配需显式报错，撤回误批决定",
+            "payload_hash": "c42d5ecb144f7cb59413fc7a1b1515e4fa2cddeb84ff127ce1788b804cc69a0b",
+            "proposal_id": "P3",
+            "target": {
+              "id": "R3",
+              "rev": 1
+            },
+            "committed_partition_rev": 13,
+            "result": {
+              "action": "withdraw",
+              "proposal_id": "P3",
+              "record_id": "R3",
+              "record_rev": 1,
+              "status": "withdrawn",
+              "pinned": null
+            }
+          },
+          "[\"synthetic-owner\",\"owner-op-correct-d2\"]": {
+            "owner_action_id": "W5",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-correct-d2",
+            "action": "correct",
+            "recorded_at": "2026-12-25T13:00:00Z",
+            "reason": "补充码点双计边界",
+            "payload_hash": "dcb4c08a1ae2364c02f2047b1143348d1f9804506541d65e6ef12634dfd313ad",
+            "proposal_id": "P4",
+            "target": {
+              "id": "D2",
+              "rev": 1
+            },
+            "committed_partition_rev": 14,
+            "result": {
+              "action": "correct",
+              "proposal_id": "P4",
+              "status": "pending"
+            }
+          },
+          "[\"synthetic-owner\",\"owner-op-approve-p4\"]": {
+            "owner_action_id": "W6",
+            "reviewer": "synthetic-owner",
+            "owner_operation_id": "owner-op-approve-p4",
+            "action": "approve",
+            "recorded_at": "2026-12-25T13:05:00Z",
+            "reason": "批准主人更正候选 P4",
+            "payload_hash": "092998a9bd5adba87ad2533844b4e83d1552bef26e08dfdcf4122c003b309961",
+            "proposal_id": "P4",
+            "target": {
+              "id": "D2",
+              "rev": 2
+            },
+            "committed_partition_rev": 15,
+            "result": {
+              "outcome": "approved",
+              "proposal_id": "P4",
+              "record_id": "D2",
+              "record_rev": 2
+            }
+          }
+        },
+        "pinned": null,
+        "pin_history": [
+          {
+            "action": "pin",
+            "id": "R3",
+            "rev": 1,
+            "reviewer": "synthetic-owner",
+            "owner_action_id": "W3",
+            "recorded_at": "2026-12-25T12:20:00Z"
+          },
+          {
+            "action": "auto_unpin_on_withdraw",
+            "id": "R3",
+            "rev": 1,
+            "reviewer": "synthetic-owner",
+            "owner_action_id": "W4",
+            "recorded_at": "2026-12-25T12:30:00Z"
+          }
+        ]
+      }
+    },
+    "personal": {}
+  }
+}

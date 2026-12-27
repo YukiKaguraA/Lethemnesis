@@ -1,0 +1,6 @@
+- insert:
+    - id: lethemnesis-host-guard
+      name: dsh-lethemnesis-host-guard
+      config:
+        toolPrefixes:
+          - mcp__lethemnesis__
