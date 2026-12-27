@@ -8,11 +8,13 @@ Use this section for the v0.1.5 candidate. Sections 1–8 below preserve the v0.
 
 The four tools are `brief`, `search`, `get` and `propose`. Send a single object as tool arguments. Parse the JSON in `content[0].text`. A business error can arrive in a successful MCP response. For `needs_input`, use `field_path` and `minimal_example` to correct the request. A host may reject malformed arguments before they reach the server.
 
-The trusted host chooses the actor, instance, role, project and workspace. Keep these credentials outside tool inputs. A shared configuration, a fixed path or a missing worker marker cannot establish a verified main session. `AGENT_BRIDGE_PARENT_CONTEXT=worker` blocks writes even if main-session flags are set. Restricted sessions may read only the authorized bound project, without personal or global fallback. Binding and visibility checks precede partition access and counting.
+The trusted host chooses the actor, instance, role, project and workspace. Keep these credentials outside tool inputs. A shared configuration, a fixed path or a missing worker marker cannot establish a verified main session. `AGENT_BRIDGE_PARENT_CONTEXT=worker` blocks writes even if main-session flags are set.
+
+Restricted sessions (`subagent`, `worker` or `is_background: true`) cannot write. They may read only the authorized bound project, without personal or global fallback. Other sessions without verified main status retain their ordinary permissions but cannot write a `working_plan`. Binding and visibility checks precede partition access and counting.
 
 ### Start with the bound project
 
-Call `search` with these arguments. Use `topic` and `conditions` inside `query` when the task already supplies them.
+Call `search` with these arguments. Use `topic` and `conditions` inside `query` when the task supplies them. Among search modes, only `filter` accepts a boolean `conditions.blocked`. Omit it from `handoff` and inspect the `blockers` slot for current blockers.
 
 ```json
 {"target":{"space":"project","project_id":"demo-a"},"query":{"mode":"handoff"}}
@@ -67,7 +69,7 @@ Only a verified main session on the bound project can propose a `working_plan`. 
 
 The registered project, topic and normalized conditions identify one chain. To continue it, read the latest revision, supply that exact `replaces` reference and explain the change in `change_reason`. Recheck dependencies even when the text stays the same. Restate a future `valid_until` to retain a deadline. Use `change.action` of `conclude` to close a trial or `resume` to reopen a closed or expired one with a next step. The plan remains outside the Inbox. Propose a formal decision separately when the owner needs to approve a change.
 
-Retry an uncertain operation with the same ID and identical arguments. A reused ID with a changed payload fails. For `working_plan_exists` or `revision_mismatch`, read the head before submitting a new intent with a fresh ID. Check the binding on `unbound` and session eligibility on `unavailable`. Never grant shared credentials to repair a failed write.
+Retry an uncertain operation with the same ID and identical arguments. A reused ID with a changed payload fails. For `working_plan_exists` or `revision_mismatch`, read the latest plan revision. For `stale_target_rev`, recheck the formal record referenced in `based_on` before updating the plan. A superseded or withdrawn dependency may change the next step. Submit a revised intent with a fresh operation ID. Check the binding on `unbound` and session eligibility on `unavailable`. Never grant shared credentials to repair a failed write.
 
 ### Follow the current review and restore history
 

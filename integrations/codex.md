@@ -97,9 +97,13 @@ See the [v0.1.5 contract](../docs/contract.md#v015-project-handoff) for coverage
 
 ### Main-session qualification
 
-The shared stdio example above demonstrates ordinary isolated access. To qualify plan writes in the tested Codex App Server setup, a separate controller owned a private MCP connection, one ephemeral root thread and its active turn. It checked native thread, turn and call IDs, parent and role metadata, the effective workspace and the requested project on each call. Missing, duplicate or inconsistent evidence stopped forwarding. Workers could not acquire that connection through tool arguments.
+The shared stdio example above covers ordinary access. The qualification run used a separate controller that held the private MCP connection. It checked the root thread, parent and role metadata, active turn, call ID, effective workspace and requested project before forwarding. This repository does not install that controller. Without equivalent isolation, keep main verification off and report the unavailable plan write.
 
-The isolated controller was tested with Codex CLI `0.180.0-alpha.5.1`. This repository does not install it. Desktop sessions, background workers and shared profiles do not inherit that result. Without equivalent isolation, keep main verification off and report the unavailable plan write.
+| Evidence | Scope |
+|---|---|
+| Live Codex CLI `0.180.0-alpha.5.1` App Server | An assigned ephemeral root thread called `brief`, `search` with `handoff`, `propose` and `get` to write and read back a project trial. Another root thread was refused. Changing the assigned thread's workspace on the next turn also prevented a write to the original project. |
+| Controller checks | Ten synthetic rejection cases covered missing identity, a stale turn, parent and subagent metadata, worker or unknown sources, role and workspace mismatches, and an out-of-scope project. The controller also checks for reused call IDs before forwarding. |
+| Outside this result | The run did not launch a live Codex subagent or a background or Agent Bridge worker. Desktop sessions, generic static flags and shared profiles do not qualify through this test. |
 
 ## 4. Shutdown and evidence
 
@@ -116,4 +120,4 @@ if (await probeDaemon(dir)) throw new Error('Test service still running')
 
 Exit the test shell to discard its environment. Retain only sanitized evidence and remove the isolated test directory when no longer needed.
 
-The local acceptance run exercised Codex CLI `0.180.0-alpha.5` App Server, an ephemeral thread, actual tool discovery and all four calls. The desktop chat UI, active workspace propagation across different threads, automatic start/stop or compression hooks and human approvals require separate checks. Manual takeover works independently of hooks. Recheck the protocol after host upgrades.
+The earlier v0.1 local acceptance run exercised Codex CLI `0.180.0-alpha.5` App Server, an ephemeral thread, actual tool discovery and all four calls. The desktop chat UI, active workspace propagation across different threads, automatic start/stop or compression hooks and human approvals require separate checks. Manual takeover works independently of hooks. Recheck the protocol after host upgrades.

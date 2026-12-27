@@ -4,7 +4,7 @@
 
 The guarded entry was checked on isolated headless runtimes `0.3.0-rc.5` and `0.4.0-rc.1` with the workspace service enabled where required. The final comparison used scripted replies and real host dispatch, storage and MCP calls. Earlier live model checks are recorded separately. This coverage does not qualify an unattended upgrade or a general desktop profile.
 
-Check the current directory and its registered project on every call. On 0.4, capture followed environment members at the first step and reuse that list for the turn. Missing or inconsistent turn evidence must stop forwarding. Use the [guard setup](dsh/host-guard/README.md) and [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md) before relying on a dedicated main entry.
+Check the current directory and its registered project on every call. On 0.4, capture followed environment members at the first step and reuse that list for the turn. Both `turn` and `step` must be positive safe integers. Missing, malformed or inconsistent turn evidence must stop forwarding. Use the [guard setup](dsh/host-guard/README.md) and [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md) before relying on a dedicated main entry.
 
 After compaction, verify the reference and effective workspace again. A spill marker, cut JSON or an inaccessible file leaves a gap even if a field in the visible prefix says `complete`. Narrow the query or fetch a known revision separately. Report any part that remains unseen. File integrity alone cannot demonstrate that the model saw the full reply.
 
@@ -19,13 +19,12 @@ After compaction, verify the reference and effective workspace again. A spill ma
 > live session cwd against the fixed project binding; see
 > [Workspace-binding recheck addendum](#workspace-binding-recheck-addendum-2026-12-27).
 >
-> **Effective-directory addendum (B1, 2026-12-27):** the header-only reading in
-> ADR 0004/2026-12-27 addendum is superseded by
-> [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md): the live current
-> directory is the recorded `workingDirectory` projection (not `header.cwd` and
-> not the default fallback), and 0.4 followed-environment directories are
-> snapshotted per step. See
-> [Effective-directory binding addendum](#effective-directory-binding-addendum-b1-2026-12-27).
+> **Historical B1 behavior (2026-12-27), superseded by B2 for membership snapshots.**
+> B1 replaced the header-only approach in ADR 0004 with the recorded
+> `workingDirectory` projection and took a new snapshot of the 0.4 environment
+> members at each step. The current guard retains the directory check and uses
+> one membership snapshot per turn. See [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md)
+> and the [effective-directory history](#effective-directory-binding-addendum-b1-2026-12-27).
 >
 > **B2 turn-boundary correction (2026-12-27):** DSH chooses the environment
 > member list at the first step of a turn and reuses it in later steps. B1's
@@ -312,8 +311,8 @@ its four `mcp__<serverName>__brief|search|get|propose` tools.
   part of this DSH run.
 - A human click on the rendered review page (the runs used the same loopback
   security API the page uses).
-- Task-end, pre-compaction and Stop hook triggers — not in the v0.1 contract;
-  deferred to v0.1.5 and untested.
+- The Wave 2.1 test did not exercise task-end, pre-compaction or Stop hooks.
+  They remain outside the v0.1.5 guard checks described above.
 
 ## Historical: trusted main-session guard addendum (pre-PR #5, base 65d82cc)
 

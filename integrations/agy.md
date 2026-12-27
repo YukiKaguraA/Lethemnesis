@@ -2,9 +2,14 @@
 
 ## v0.1.5 CLI scope
 
-AGY CLI `1.6.4` was tested with a dedicated ACP controller, an isolated profile and synthetic projects. It checked the native root session, the active workspace and the target project, then authorized one pending call at a time. The controller required a unique, explicit `allow_once` option and consistent nonempty IDs. Missing or ambiguous state, persistent grants and other sessions could not confer main-session authority. Fork and unassigned sessions lacked the entry. Cross-project and delegated requests were denied.
+The qualified entry used a dedicated ACP controller, an isolated profile and synthetic projects. This repository does not install the controller. The ordinary plugin registration below does not confer main-session authority. Keep main verification off on a shared entry.
 
-A main session used all four tools, wrote a project trial and read it back. These checks cover the dedicated controller. It is separate from the ordinary plugin registration below. Keep main verification off on a shared entry. The desktop GUI, automatic hooks and general background access remain outside this result.
+| Evidence | Scope |
+|---|---|
+| Live AGY CLI `1.6.4` over ACP | The main session used all four tools and read back its project trial. Each pending call needed a fresh decision, including repeated calls to `brief`. The host offered `allow_once` and `reject_once`. Fork and unassigned sessions lacked the entry. The controller refused cross-project writes and writes from `research` and `self` delegates. A separate workspace preflight rejected a mismatched project binding. |
+| Controller checks | Twelve synthetic permission inputs and 28 component cases exercised the decision logic. It requires a pending call, a single explicit `allow_once` option and consistent, nonempty IDs. Missing status, ambiguous or persistent-only grants, reused call IDs and overly broad approval settings were rejected. |
+| Archive replay | Rechecking ten recorded permission requests with their scenario targets reproduced seven one-time grants and three denials. This replay added no live host samples. |
+| Outside this result | The desktop GUI, automatic hooks and general background access remain untested here. A controlled `AGENT_BRIDGE_PARENT_CONTEXT=worker` check verified write refusal. No native Agent Bridge worker was launched for this check. |
 
 See the [v0.1.5 contract](../docs/contract.md#v015-project-handoff) and the [takeover steps](#4-standard-takeover--wrap-up-rules). The CLI `1.6.1` host inventory, configuration examples and Wave 2.1 receipts below describe the earlier compatibility run.
 
@@ -224,20 +229,20 @@ To completely remove a temporary AGY test registration and restore a clean state
 
 ## 6. AGY Hook Capability Matrix
 
-Inspected from Antigravity's `agy-customizations/docs/hooks.md` (read-only). **Hooks are NOT a v0.1 delivery prerequisite**; v0.1 uses the manual takeover/wrap-up rules in Section 4. Documented events remain honestly marked `未测` until verified in an isolated test configuration (deferred to v0.1.5), and missing events are marked `不可用`. Do not extrapolate AGY hook results to Codex or DSH.
+This inventory follows the inspected AGY `agy-customizations/docs/hooks.md`. The qualified v0.1.5 entry uses the manual steps in Section 4. Hook execution remains outside its scope. `未测` marks a documented event without a live check. `不可用` marks an event missing from this inventory. Check Codex and DSH separately.
 
 | Reminder / Lifecycle Need | AGY `hooks.json` Event | Documented Mechanism & Notes | Status |
 |---|---|---|---|
-| Session-start takeover reminder | `SessionStart` | Fires once when a new conversation starts; supports `injectSteps` (`systemMessage`). | `未测` (文档支持，v0.1.5 另行实测) |
-| Per-turn / pre-model reminder | `PreInvocation` | Fires before **every** model call (`invocationNum == 0` gates turn start); supports `injectSteps` (`systemMessage`) and `terminationBehavior`. | `未测` (文档支持，v0.1.5 另行实测) |
-| Post-tool continuation check | `PostInvocation` | Fires after tool calls complete; supports `injectSteps` and `terminationBehavior` (`force_continue` / `terminate`). | `未测` (文档支持，v0.1.5 另行实测) |
-| Tool-call audit / gate | `PreToolUse` / `PostToolUse` | Grouped by tool `matcher` regex; supports decision gating (`PreToolUse`) or result overwrite (`PostToolUse`). | `未测` (文档支持，v0.1.5 另行实测) |
-| Task-end / Stop wrap-up reminder | `Stop` | Fires when the execution loop terminates (`terminationReason`, `fullyIdle`, `continuationActive`); supports `decision: "continue"` + `reason`. Must guard on `continuationActive` to prevent loops. No separate `TaskEnd` event exists. | `未测` (文档支持，v0.1.5 另行实测) |
+| Session-start takeover reminder | `SessionStart` | Fires once at conversation start and supports `injectSteps` (`systemMessage`). | `未测` |
+| Per-turn / pre-model reminder | `PreInvocation` | Fires before each model call. `invocationNum == 0` selects the turn start. Supports `injectSteps` and `terminationBehavior`. | `未测` |
+| Post-tool continuation check | `PostInvocation` | Runs after tool calls and supports `injectSteps` and `terminationBehavior` (`force_continue` / `terminate`). | `未测` |
+| Tool-call audit | `PreToolUse` / `PostToolUse` | A tool `matcher` selects the hook. A valid `PreToolUse` decision can gate a call. `PostToolUse` can change a result. See the failure behavior below. | `未测` |
+| Task-end / Stop wrap-up reminder | `Stop` | Fires when the loop stops. Check `continuationActive` before returning `decision: "continue"` with a `reason` to avoid loops. The inventory has no separate `TaskEnd` event. | `未测` |
 | Pre-compaction reminder | *(none)* | AGY `hooks.json` defines only the 6 events above (`SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`); no pre-compaction event is defined. | `不可用` |
 
 Additional documented AGY hook constraints (`hooks.md`):
 - Only `"type": "command"` (synchronous shell command via `cmd /c` on Windows) is supported; no async, HTTP, or prompt hooks.
-- User/workspace hooks fail open on error or invalid protojson stdout.
+- User and workspace `PreToolUse` hooks honor valid decisions but fail open on execution errors or invalid JSON. Do not rely on them to authorize main-session writes. The inspected documentation treats organization-required `PreToolUse` hooks and MCP/SDK policy hooks separately.
 - Native plugin hooks must live at `<plugin_dir>/hooks.json` (plugin root).
 
 ---
@@ -332,4 +337,4 @@ Two temp directories were registered in the temp store (`demo-a` → `<temp ws-a
 
 - **AGY Desktop GUI (App / IDE)**: Live verification above exercised Antigravity CLI `1.6.1` (`agy.exe --no-server`); the Desktop GUI's **Additional Options (...) > MCP Servers** panel and interactive desktop chat UI remain `未测` (deliberately not exercised against the user's real desktop profile).
 - **Manual browser owner approval**: The live AGY CLI test exercised the same loopback `POST /api/review/decide` endpoint with `Host` / `Origin` / per-page CSRF token that `web/review.js` calls; manual owner clicks in a real browser UI remain separate from this CLI run.
-- **AGY `hooks.json` live triggers**: Deferred to v0.1.5; manual takeover/wrap-up rules work independently of hooks.
+- **AGY `hooks.json` live triggers** remain untested and outside the qualified v0.1.5 entry. The manual takeover and wrap-up steps work independently of hooks.
