@@ -233,7 +233,7 @@ export function resolveWorkspacePolicy(env) {
  *   registry, a changed directory, prefix-only matches and unregistered paths
  *   all fail closed.
  *
- * @param {{ dataDir?: unknown, workspaceDir?: unknown, projectId?: unknown, sessionCwd?: unknown, expectedProjectId?: string }} input
+ * @param {{ dataDir?: unknown, workspaceDir?: unknown, projectId?: unknown, sessionCwd?: unknown, additionalCwds?: unknown[], expectedProjectId?: string }} input
  * @returns {{ ok: true, actualProjectId: string, fixedProjectId: string, expectedProjectId?: string }
  *   | { ok: false, code: string, message: string, detail: string }}
  */
@@ -252,6 +252,13 @@ export function preflightWorkspace(input) {
   const actualProjectId = findUniqueProjectForPath(projects, input.sessionCwd)
   if (actualProjectId === null) return fail('session working directory cannot be mapped to one registered project')
   if (actualProjectId !== fixedProjectId) return fail('session working directory maps to a different project than the fixed binding')
+  const additionalCwds = input.additionalCwds === undefined ? [] : input.additionalCwds
+  if (!Array.isArray(additionalCwds)) return fail('additional session workspace paths must be an array')
+  for (const additionalCwd of additionalCwds) {
+    const additionalProjectId = findUniqueProjectForPath(projects, additionalCwd)
+    if (additionalProjectId === null) return fail('an additional session workspace path cannot be mapped to one registered project')
+    if (additionalProjectId !== fixedProjectId) return fail('an additional session workspace path maps to a different project than the fixed binding')
+  }
   if (input.expectedProjectId !== undefined && input.expectedProjectId !== actualProjectId) {
     return fail('session working directory maps to a different project than the expected project')
   }
@@ -261,6 +268,153 @@ export function preflightWorkspace(input) {
     fixedProjectId,
     ...(input.expectedProjectId !== undefined ? { expectedProjectId: input.expectedProjectId } : {}),
   }
+}
+
+/**
+ * Read one Host-only Session projection. Absent entries are distinct from a
+ * present `null` value; unreadable state is never evidence.
+ *
+ * @param {unknown} session
+ * @param {string} key
+ * @returns {{ present: boolean, readable: boolean, value?: unknown, error?: string | null }}
+ */
+function readSessionState(session, key) {
+  try {
+    const view = session !== null && typeof session === 'object' && typeof session.readonlyView === 'function'
+      ? session.readonlyView()
+      : undefined
+    if (view === null || typeof view !== 'object' || typeof view.getState !== 'function') {
+      return { present: false, readable: false }
+    }
+    const entry = view.getState(key)
+    if (entry === undefined) return { present: false, readable: true }
+    if (entry === null || typeof entry !== 'object') return { present: true, readable: false }
+    const failed = entry.meta?.error === true
+    return {
+      present: true,
+      readable: !failed,
+      value: entry.value ?? null,
+      error: failed ? 'session projection failed' : null,
+    }
+  } catch (error) {
+    return { present: false, readable: false, error: String(error) }
+  }
+}
+
+/**
+ * Capture the directories of the environment this Session follows for one
+ * turn. The session-environment plugin chooses the usable environment list at
+ * the first step of a turn and reuses that list in later steps; the Host guard
+ * snapshots it once at the same turn boundary. Later pre-steps of the same
+ * turn keep the turn snapshot, so a registry change mid-turn cannot change the
+ * effective set until the next turn's first step. Existing/usable paths are
+ * still re-inspected on every call by the normal per-call real-path checks.
+ *
+ * 0.3 has no session-environment projection (no multi-directory feature) and
+ * yields an empty additional-directory list. The 0.4 default headless
+ * composition has the projection but no workspaceRegistry; an explicit
+ * environment id without a readable registry is not evidence and fails closed.
+ *
+ * @param {any} ctx
+ * @param {any} agent
+ * @returns {{ ok: boolean, paths: string[], environmentPresent: boolean, environmentId: string | null }}
+ */
+function captureEnvironmentSnapshot(ctx, agent) {
+  const session = agent?.session
+  const failed = { ok: false, paths: [], environmentPresent: false, environmentId: null }
+  if (session === null || typeof session !== 'object') return failed
+  const state = readSessionState(session, 'environment')
+  if (!state.readable || state.error) return failed
+  if (!state.present) return { ok: true, paths: [], environmentPresent: false, environmentId: null }
+  if (state.value === null || state.value === undefined) {
+    return { ok: true, paths: [], environmentPresent: false, environmentId: null }
+  }
+  if (typeof state.value !== 'object' || typeof state.value.id !== 'string' || state.value.id.length === 0) {
+    return failed
+  }
+  const environmentId = state.value.id
+  const registry = ctx.get?.('workspaceRegistry')
+  if (registry === null || typeof registry !== 'object' || typeof registry.environments?.get !== 'function') {
+    return failed
+  }
+  let environment
+  try {
+    environment = registry.environments.get(environmentId)
+  } catch {
+    return failed
+  }
+  if (environment === null || typeof environment !== 'object' || !Array.isArray(environment.resources)) {
+    return failed
+  }
+  const paths = []
+  for (const resource of environment.resources) {
+    if (resource === null || typeof resource !== 'object' || typeof resource.path !== 'string' || resource.path.length === 0) {
+      return failed
+    }
+    paths.push(resource.path)
+  }
+  return { ok: true, paths, environmentPresent: true, environmentId }
+}
+
+/**
+ * Read the live, verifiable view of one Agent's workspace from the Host
+ * services. The Session header, the current working-directory projection (not
+ * the service's default-directory fallback), the turn-snapshotted environment
+ * directories and the local-host selection are all required.
+ *
+ * @param {any} ctx
+ * @param {any} agent
+ * @param {WeakMap<object, { ok: boolean, paths: string[], environmentPresent: boolean, environmentId: string | null, turn: number | null, step: number | null }>} environmentSnapshots
+ * @returns {{ ok: true, currentCwd: string, environmentCwds: string[], host: null } | { ok: false }}
+ */
+function readWorkspaceView(ctx, agent, environmentSnapshots) {
+  const session = agent?.session
+  const workingDirectory = ctx.workingDirectory
+  if (session === null || typeof session !== 'object' || workingDirectory === null
+    || typeof workingDirectory !== 'object' || typeof workingDirectory.get !== 'function') {
+    return { ok: false }
+  }
+  const state = readSessionState(session, 'workingDirectory')
+  if (!state.readable || state.error || !state.present || typeof state.value !== 'string' || state.value.length === 0) {
+    return { ok: false }
+  }
+  let current
+  try {
+    current = workingDirectory.get(session)
+  } catch {
+    return { ok: false }
+  }
+  if (current !== state.value) return { ok: false }
+  let host
+  try {
+    host = typeof workingDirectory.host === 'function' ? workingDirectory.host(session) : 'UNVERIFIED_HOST'
+  } catch {
+    return { ok: false }
+  }
+  if (host !== null && host !== undefined) return { ok: false }
+  const environmentState = readSessionState(session, 'environment')
+  if (!environmentState.readable || environmentState.error) return { ok: false }
+  let environmentPresent = false
+  let environmentId = null
+  if (environmentState.present && environmentState.value !== null && environmentState.value !== undefined) {
+    if (typeof environmentState.value !== 'object' || typeof environmentState.value.id !== 'string' || environmentState.value.id.length === 0) {
+      return { ok: false }
+    }
+    environmentPresent = true
+    environmentId = environmentState.value.id
+  }
+  const environment = environmentSnapshots.get(session)
+  // A Session following an environment needs a turn-start snapshot. Never
+  // rebuild the environment member list from the live registry at call time.
+  if (environment === undefined) {
+    if (!environmentPresent) return { ok: true, currentCwd: current, environmentCwds: [], host: null }
+    return { ok: false }
+  }
+  if (environment === null || typeof environment !== 'object' || environment.ok !== true || !Array.isArray(environment.paths)
+    || environment.environmentPresent !== environmentPresent || environment.environmentId !== environmentId) {
+    return { ok: false }
+  }
+  return { ok: true, currentCwd: current, environmentCwds: environment.paths.slice(), host: null }
 }
 
 /**
@@ -312,9 +466,10 @@ export function toolAccess(operation) {
  * @param {{ name: string, agent?: { session?: { header?: unknown } } }} execution
  * @param {readonly string[]} prefixes
  * @param {{ dataDir?: string, workspaceDir?: string, projectId?: string }} [workspacePolicy]
+ * @param {{ ok: true, currentCwd: string, environmentCwds: string[], host: null } | { ok: false }} [workspaceView]
  * @returns {{ allow: boolean, reason?: string, code?: string, name?: string, sessionKind: string } | undefined}
  */
-export function evaluateToolCall(execution, prefixes, workspacePolicy) {
+export function evaluateToolCall(execution, prefixes, workspacePolicy, workspaceView) {
   const matched = matchGuardedTool(execution.name, prefixes)
   if (!matched) return undefined
   const sessionKind = classifyAgentSession(execution.agent)
@@ -329,17 +484,27 @@ export function evaluateToolCall(execution, prefixes, workspacePolicy) {
     }
   }
   if (workspacePolicy !== undefined) {
+    const workspaceDenied = {
+      allow: false,
+      sessionKind,
+      reason: WORKSPACE_BINDING_MISMATCH_MESSAGE,
+      code: WORKSPACE_BINDING_MISMATCH_CODE,
+      name: WORKSPACE_BINDING_MISMATCH_NAME,
+    }
+    if (workspaceView === null || typeof workspaceView !== 'object' || workspaceView.ok !== true
+      || typeof workspaceView.currentCwd !== 'string' || workspaceView.currentCwd.length === 0
+      || !Array.isArray(workspaceView.environmentCwds) || workspaceView.host !== null) {
+      return workspaceDenied
+    }
     const header = execution.agent?.session?.header
     const headerObject = header !== null && typeof header === 'object' ? header : {}
-    const checked = preflightWorkspace({ ...workspacePolicy, sessionCwd: headerObject.cwd })
+    const checked = preflightWorkspace({
+      ...workspacePolicy,
+      sessionCwd: workspaceView.currentCwd,
+      additionalCwds: [headerObject.cwd, ...workspaceView.environmentCwds],
+    })
     if (!checked.ok) {
-      return {
-        allow: false,
-        sessionKind,
-        reason: WORKSPACE_BINDING_MISMATCH_MESSAGE,
-        code: WORKSPACE_BINDING_MISMATCH_CODE,
-        name: WORKSPACE_BINDING_MISMATCH_NAME,
-      }
+      return workspaceDenied
     }
   }
   return { allow: true, sessionKind }
@@ -443,10 +608,55 @@ export function apply(ctx, config) {
   const resolved = resolveHostGuardConfig(config)
   const prefixes = resolved.prefixes
   const workspacePolicy = resolved.workspacePolicy
+  const environmentSnapshots = new WeakMap()
+  if (typeof ctx.on === 'function') {
+    ctx.on('agent/created', ({ agent }) => {
+      const session = agent?.session
+      if (session !== null && typeof session === 'object') environmentSnapshots.delete(session)
+    })
+    ctx.on('agent/pre-step', async (payload, next) => {
+      const agent = payload?.agent
+      const session = agent?.session
+      if (session !== null && typeof session === 'object') {
+        const turn = Number.isSafeInteger(payload?.turn) && payload.turn > 0 ? payload.turn : null
+        const step = Number.isSafeInteger(payload?.step) && payload.step > 0 ? payload.step : null
+        const existing = environmentSnapshots.get(session)
+        if (turn !== null && step === 1) {
+          // First step of a turn is the one Host boundary where the followed
+          // environment's member list is selected. Snapshot it once.
+          try {
+            environmentSnapshots.set(session, { ...captureEnvironmentSnapshot(ctx, agent), turn, step })
+          } catch {
+            environmentSnapshots.set(session, {
+              ok: false, paths: [], environmentPresent: false, environmentId: null, turn, step,
+            })
+          }
+        } else if (step !== null && turn !== null && existing !== undefined && existing.turn === turn && existing.ok === true) {
+          // Same turn, later step: keep the turn-start member list. Do not
+          // read registry resource membership again at this boundary.
+        } else {
+          // Missing first step, malformed turn/step, stale previous-turn
+          // snapshot, or a failed first step: fail closed for this combination.
+          environmentSnapshots.set(session, {
+            ok: false, paths: [], environmentPresent: false, environmentId: null, turn, step,
+          })
+        }
+      }
+      return next()
+    })
+  }
   ctx.tools.guard((execution) => {
     let decision
     try {
-      decision = evaluateToolCall(execution, prefixes, workspacePolicy)
+      let workspaceView
+      if (workspacePolicy !== undefined) {
+        try {
+          workspaceView = readWorkspaceView(ctx, execution.agent, environmentSnapshots)
+        } catch {
+          workspaceView = { ok: false }
+        }
+      }
+      decision = evaluateToolCall(execution, prefixes, workspacePolicy, workspaceView)
     } catch {
       return {
         reason: 'MAIN_SESSION_REQUIRED: the Host guard could not verify this session.',
@@ -472,4 +682,4 @@ export function apply(ctx, config) {
 }
 
 export const name = 'dsh-lethemnesis-host-guard'
-export const inject = ['tools', 'mcpManager']
+export const inject = ['tools', 'mcpManager', 'workingDirectory']

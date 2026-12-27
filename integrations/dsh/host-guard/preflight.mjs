@@ -18,6 +18,13 @@ function option(name) {
   if (index >= 0 && index + 1 < args.length) return args[index + 1]
   return undefined
 }
+function options(name) {
+  const values = []
+  for (let index = 0; index < args.length; index++) {
+    if (args[index] === name && index + 1 < args.length) values.push(args[index + 1])
+  }
+  return values
+}
 
 if (args.includes('--help') || args.includes('-h')) {
   console.log(
@@ -30,6 +37,7 @@ if (args.includes('--help') || args.includes('-h')) {
       '  --workspace-dir <dir>        fixed LETHEMNESIS_WORKSPACE_DIR binding',
       '  --project-id <id>            fixed LETHEMNESIS_PROJECT_ID binding',
       '  --expected-project-id <id>   additionally require this project id',
+      '  --additional-cwd <dir>       another effective session directory (repeatable)',
       '',
       'Exit 0: aligned. Exit 1: reject (do not start the main entry/session). Exit 2: usage.',
     ].join('\n'),
@@ -47,12 +55,14 @@ const dataDir = option('--data-dir') ?? process.env.LETHEMNESIS_DATA_DIR
 const workspaceDir = option('--workspace-dir') ?? process.env.LETHEMNESIS_WORKSPACE_DIR
 const projectId = option('--project-id') ?? process.env.LETHEMNESIS_PROJECT_ID
 const expectedProjectId = option('--expected-project-id')
+const additionalCwds = options('--additional-cwd')
 
 const result = preflightWorkspace({
   ...(dataDir !== undefined ? { dataDir } : {}),
   ...(workspaceDir !== undefined ? { workspaceDir } : {}),
   ...(projectId !== undefined ? { projectId } : {}),
   ...(expectedProjectId !== undefined ? { expectedProjectId } : {}),
+  ...(additionalCwds.length > 0 ? { additionalCwds } : {}),
   sessionCwd,
 })
 console.log(JSON.stringify(result))
