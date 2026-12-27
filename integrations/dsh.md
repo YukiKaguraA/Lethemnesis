@@ -1,5 +1,15 @@
 # DSH Desktop binding & access
 
+## v0.1.5 guard scope
+
+The guarded entry was checked on isolated headless runtimes `0.3.0-rc.5` and `0.4.0-rc.1` with the workspace service enabled where required. The final comparison used scripted replies and real host dispatch, storage and MCP calls. Earlier live model checks are recorded separately. This coverage does not qualify an unattended upgrade or a general desktop profile.
+
+Check the current directory and its registered project on every call. On 0.4, capture followed environment members at the first step and reuse that list for the turn. Both `turn` and `step` must be positive safe integers. Missing, malformed or inconsistent turn evidence must stop forwarding. Use the [guard setup](dsh/host-guard/README.md) and [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md) before relying on a dedicated main entry.
+
+After compaction, verify the reference and effective workspace again. A spill marker, cut JSON or an inaccessible file leaves a gap even if a field in the visible prefix says `complete`. Narrow the query or fetch a known revision separately. Report any part that remains unseen. File integrity alone cannot demonstrate that the model saw the full reply.
+
+### Entry history
+
 > **v0.1.5 final-entry addendum (2026-12-26):** the final PR #5 entry, H01/H02
 > revalidation and host spill receipts are in
 > [Final DSH guard entry — PR #5 integration](#final-dsh-entry) below. The earlier
@@ -9,13 +19,12 @@
 > live session cwd against the fixed project binding; see
 > [Workspace-binding recheck addendum](#workspace-binding-recheck-addendum-2026-12-27).
 >
-> **Effective-directory addendum (B1, 2026-12-27):** the header-only reading in
-> ADR 0004/2026-12-27 addendum is superseded by
-> [ADR 0005](docs/decisions/0005-dsh-effective-workspace.md): the live current
-> directory is the recorded `workingDirectory` projection (not `header.cwd` and
-> not the default fallback), and 0.4 followed-environment directories are
-> snapshotted per step. See
-> [Effective-directory binding addendum](#effective-directory-binding-addendum-b1-2026-12-27).
+> **Historical B1 behavior (2026-12-27), superseded by B2 for membership snapshots.**
+> B1 replaced the header-only approach in ADR 0004 with the recorded
+> `workingDirectory` projection and took a new snapshot of the 0.4 environment
+> members at each step. The current guard retains the directory check and uses
+> one membership snapshot per turn. See [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md)
+> and the [effective-directory history](#effective-directory-binding-addendum-b1-2026-12-27).
 >
 > **B2 turn-boundary correction (2026-12-27):** DSH chooses the environment
 > member list at the first step of a turn and reuses it in later steps. B1's
@@ -24,10 +33,12 @@
 > step, stale turn snapshot, or changed environment id. Current directory, host,
 > paths, registry mapping and identity stay per-call checks. See
 > [Effective-directory binding addendum](#effective-directory-binding-addendum-b1-2026-12-27)
-> and [ADR 0005](docs/decisions/0005-dsh-effective-workspace.md).
+> and [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md).
 
-**Status:** live-verified on DSH Desktop `0.3.0-rc.5` against commit
-`404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). The latest
+### Historical desktop baseline
+
+The Wave 2.1 test used DSH Desktop `0.3.0-rc.5` against commit
+`404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). That
 run covers strict binding, per-partition review links and restart replay
 (see "Wave 2.1 DSH Desktop short test" below); earlier formal-module receipts
 remain below. All runs used temporary isolated entries with synthetic identity
@@ -35,7 +46,7 @@ remain below. All runs used temporary isolated entries with synthetic identity
 Each test entry was removed and the profile restored afterward; no
 Lethemnesis server remains registered in the DSH profile.
 
-Verified against the running host, not against another DSH version:
+The following inventory applies to that desktop run.
 
 | Item | Value |
 |---|---|
@@ -159,14 +170,14 @@ in "Wave 2.1 DSH Desktop short test" below.
 - **First use:** open a new DSH session after the server row is loaded; the
   initial discovery is asynchronous, so wait for the four `mcp__…` tools before
   sending the first memory prompt.
-- **Take over a task:** call `brief` for the registered project once, then
-  `search` with `{ "mode": "recent" }` for changes; use `get` to inspect
-  evidence and history.
-- **Write:** propose only progress / tested observations / hypotheses as
-  normal records; decisions, preferences, deployment, acceptance go to the
+- **Take over a task** using `search({target, query:{mode:"handoff"}})` on the bound project. Check the current trials, tested conditions, blockers, formal decisions and plans needing recheck.
+  Use `brief` for confirmed preferences and pins. Follow `next_cursor` on the unchanged query. Use `filter` and `get` for missing evidence.
+  Batch up to eight known revisions. Fetch `single_only_refs` separately. See the [v0.1.5 contract](../docs/contract.md#v015-project-handoff).
+- **Write** a project `working_plan` only through a verified main entry. Keep trial revisions separate from formal decisions. Record ordinary progress and observations within their scope.
+  Decisions, preferences, deployment and acceptance proposals go to the
   owner's Inbox. Never claim a save succeeded when the tool call failed.
-- **Review:** the local review page URL is returned by `propose` on `pending`;
-  it must be opened by the owner. DSH exposes no approval tool.
+- **Review** the live `current_review` and any `reopened_as` successor on replay. Share the loopback link only while the corresponding candidate is pending. Withdrawn dependencies need rechecking.
+  Leave approval to the owner. DSH exposes no approval tool.
 - **Disable the test entry:** remove the `mcp-server-lethemnesis-test` row from
   the profile patch (or disable it with `disabled: true`), reload/restart DSH,
   open a new session, and delete the temporary data directory. Do not point
@@ -300,8 +311,8 @@ its four `mcp__<serverName>__brief|search|get|propose` tools.
   part of this DSH run.
 - A human click on the rendered review page (the runs used the same loopback
   security API the page uses).
-- Task-end, pre-compaction and Stop hook triggers — not in the v0.1 contract;
-  deferred to v0.1.5 and untested.
+- The Wave 2.1 test did not exercise task-end, pre-compaction or Stop hooks.
+  They remain outside the v0.1.5 guard checks described above.
 
 ## Historical: trusted main-session guard addendum (pre-PR #5, base 65d82cc)
 
@@ -572,7 +583,7 @@ policy.
 > **B1 follow-up:** this section is kept as the historical record of the first
 > workspace gate. Its `session.header.cwd`-only rule was disproved natively on
 > DSH 0.3/0.4 and is superseded by
-> [ADR 0005](docs/decisions/0005-dsh-effective-workspace.md) and the
+> [ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md) and the
 > [effective-directory addendum](#effective-directory-binding-addendum-b1-2026-12-27)
 > below.
 
@@ -670,7 +681,7 @@ allowed fixed-A reads and writes. In 0.4, mounting `workspaceRegistry` also made
 `Other directories of this session` real; an environment `[A1, B]` or
 `[A1, C]` (C unregistered) likewise allowed a fixed-A entry to read and write.
 The decision is recorded in
-[ADR 0005](docs/decisions/0005-dsh-effective-workspace.md).
+[ADR 0005](../docs/decisions/0005-dsh-effective-workspace.md).
 
 **Call-time evidence.** For a managed entry, every guarded call must now satisfy
 all of the following before MCP:
