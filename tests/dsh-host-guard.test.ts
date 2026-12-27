@@ -140,7 +140,7 @@ function makeEnvironmentRegistry(resourcesById: Record<string, string[]>) {
 function makeHostContext(options: { registry?: any, defaultCwd?: string } = {}) {
   let guardFn: any
   let registry = options.registry
-  const preStepListeners: any[] = []
+  const listeners = new Map<string, any[]>()
   const ctx: any = {
     tools: {
       guard(fn: any) {
@@ -160,7 +160,9 @@ function makeHostContext(options: { registry?: any, defaultCwd?: string } = {}) 
       },
     },
     on(event: string, fn: any) {
-      if (event === 'agent/pre-step') preStepListeners.push(fn)
+      const current = listeners.get(event) ?? []
+      current.push(fn)
+      listeners.set(event, current)
     },
     get(name: string) {
       if (name === 'workspaceRegistry') return registry
@@ -173,9 +175,14 @@ function makeHostContext(options: { registry?: any, defaultCwd?: string } = {}) 
     setRegistry(next: any) {
       registry = next
     },
-    async emitPreStep(agent: any) {
-      for (const listener of preStepListeners) {
-        await listener({ agent, step: 1 }, async () => {})
+    async emitCreated(agent: any) {
+      for (const listener of listeners.get('agent/created') ?? []) {
+        await listener({ agent, signal: new AbortController().signal })
+      }
+    },
+    async emitPreStep(agent: any, turn = 1, step = 1) {
+      for (const listener of listeners.get('agent/pre-step') ?? []) {
+        await listener({ agent, turn, step, signal: new AbortController().signal }, async () => {})
       }
     },
   }
@@ -797,7 +804,7 @@ test('B1: current working-directory projection, not header/default fallback, aut
   }
 })
 
-test('B1: multi-directory environment is snapshotted per step; all effective paths must map to the fixed project', async () => {
+test('B1/B2: environment membership follows the turn boundary; per-call checks remain live', async () => {
   const fixture = await makeWorkspaceFixture()
   try {
     const resources: Record<string, string[]> = { env: [fixture.dirMulti1, fixture.dirMulti2] }
@@ -828,69 +835,101 @@ test('B1: multi-directory environment is snapshotted per step; all effective pat
       },
     }, options)
     const agent = makeAgent({ environment: { id: 'env' } })
-    const expectAll = (allow: boolean) => {
+    const expectFor = (target: any, allow: boolean) => {
       for (const prefix of names) {
         for (const operation of ['brief', 'search', 'get', 'propose']) {
-          const result = host.hook({ name: `${prefix}${operation}`, agent })
+          const result = host.hook({ name: `${prefix}${operation}`, agent: target })
           if (allow) assert.equal(result, undefined, `${prefix}${operation}`)
           else assert.equal(result?.info?.code, WORKSPACE_BINDING_MISMATCH_CODE, `${prefix}${operation}`)
         }
       }
     }
+    const expectAll = (allow: boolean) => expectFor(agent, allow)
 
-    // Same project, two registered aliases -> allowed.
-    await host.emitPreStep(agent)
+    // Turn 1 step 1: same project, two registered aliases -> allowed.
+    await host.emitPreStep(agent, 1, 1)
     expectAll(true)
 
-    // Same project, current is the other alias -> allowed.
+    // Turn 1 step 2: current directory is still checked per call, while the
+    // turn-1 environment member list stays [A1,A2].
     agent.session.__hostState.setCurrent(fixture.dirMulti2)
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 1, 2)
+    expectAll(true)
+    agent.session.__hostState.setCurrent(fixture.dirB)
+    expectAll(false)
+    agent.session.__hostState.setCurrent(fixture.dirMulti1)
     expectAll(true)
     agent.session.__hostState.setCurrent(fixture.dirMulti1)
 
     // Add another project and an unregistered directory -> refused.
     resources.env = [fixture.dirMulti1, fixture.dirB]
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 2, 1)
     expectAll(false)
     resources.env = [fixture.dirMulti1, fixture.dirOutside]
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 3, 1)
     expectAll(false)
 
     // Reorder within the same project -> allowed.
     resources.env = [fixture.dirMulti2, fixture.dirMulti1]
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 4, 1)
     expectAll(true)
 
-    // In-turn removal: B is still in this step's snapshot until the next pre-step.
+    // In-turn removal: the registry changes to [A1,A2] after turn 5 step 1;
+    // turn 5 step 2 still uses the turn-start [A1,B] list. Turn 6 step 1 sees A only.
     resources.env = [fixture.dirMulti1, fixture.dirB]
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 5, 1)
     expectAll(false)
     resources.env = [fixture.dirMulti1, fixture.dirMulti2]
+    await host.emitPreStep(agent, 5, 2)
     expectAll(false)
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 6, 1)
     expectAll(true)
 
-    // In-turn addition: B is not effective until the next pre-step, then it is refused.
+    // In-turn addition: B added after turn 7 step 1 is not effective in step 2;
+    // turn 8 step 1 uses [A1,A2,B] and is refused.
     resources.env = [fixture.dirMulti1, fixture.dirMulti2]
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 7, 1)
     expectAll(true)
     resources.env = [fixture.dirMulti1, fixture.dirMulti2, fixture.dirB]
+    await host.emitPreStep(agent, 7, 2)
     expectAll(true)
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 8, 1)
     expectAll(false)
+
+    // A later step with no valid first step / a stale previous-turn snapshot
+    // must not fall back to the live registry or to the old member list.
+    resources.env = [fixture.dirMulti1, fixture.dirMulti2]
+    await host.emitPreStep(agent, 9, 2)
+    expectAll(false)
+    // Rebuild of the Agent clears the old turn snapshot; no snapshot + an
+    // environment id is not evidence, then turn 10 step 1 captures fresh.
+    await host.emitCreated(agent)
+    expectAll(false)
+    await host.emitPreStep(agent, 10, 1)
+    expectAll(true)
+    // The same turn snapshot must match the current environment projection id.
+    agent.session.__hostState.environment = { id: 'other-environment' }
+    expectAll(false)
+    agent.session.__hostState.environment = { id: 'env' }
+    expectAll(true)
 
     // Environment id with no readable workspaceRegistry cannot be verified.
     host.setRegistry(undefined)
-    await host.emitPreStep(agent)
+    await host.emitPreStep(agent, 11, 1)
     expectAll(false)
     // A nullable/absent environment projection means no extra directories (0.3 / headless without workspace).
     host.setRegistry(makeEnvironmentRegistry(resources))
     const noEnvironment = makeAgent({ environment: null })
-    await host.emitPreStep(noEnvironment)
+    await host.emitPreStep(noEnvironment, 1, 1)
     assert.equal(host.hook({ name: `${PREFIX}brief`, agent: noEnvironment }), undefined)
     const oldHost = makeAgent({})
-    await host.emitPreStep(oldHost)
+    await host.emitPreStep(oldHost, 1, 1)
     assert.equal(host.hook({ name: `${PREFIX}brief`, agent: oldHost }), undefined)
+
+    // Missing first step for an environment-following Agent fails closed (no live capture).
+    const missingFirst = makeAgent({ environment: { id: 'env' } })
+    await host.emitPreStep(missingFirst, 12, 2)
+    expectFor(missingFirst, false)
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
   }

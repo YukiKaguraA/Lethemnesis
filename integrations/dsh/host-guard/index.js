@@ -302,12 +302,13 @@ function readSessionState(session, key) {
 }
 
 /**
- * Snapshot the directories of the environment this Session follows. The
- * session-environment plugin updates the followed environment before each
- * model step; a pre-step listener registered by this Host guard runs after the
- * base plugin's listener and sees that update. The snapshot is used for tool
- * calls in the same step, so removing a registered directory later in that
- * step cannot hide a directory that is still active until the next step.
+ * Capture the directories of the environment this Session follows for one
+ * turn. The session-environment plugin chooses the usable environment list at
+ * the first step of a turn and reuses that list in later steps; the Host guard
+ * snapshots it once at the same turn boundary. Later pre-steps of the same
+ * turn keep the turn snapshot, so a registry change mid-turn cannot change the
+ * effective set until the next turn's first step. Existing/usable paths are
+ * still re-inspected on every call by the normal per-call real-path checks.
  *
  * 0.3 has no session-environment projection (no multi-directory feature) and
  * yields an empty additional-directory list. The 0.4 default headless
@@ -316,39 +317,43 @@ function readSessionState(session, key) {
  *
  * @param {any} ctx
  * @param {any} agent
- * @returns {{ ok: boolean, paths: string[] }}
+ * @returns {{ ok: boolean, paths: string[], environmentPresent: boolean, environmentId: string | null }}
  */
 function captureEnvironmentSnapshot(ctx, agent) {
   const session = agent?.session
-  if (session === null || typeof session !== 'object') return { ok: false, paths: [] }
+  const failed = { ok: false, paths: [], environmentPresent: false, environmentId: null }
+  if (session === null || typeof session !== 'object') return failed
   const state = readSessionState(session, 'environment')
-  if (!state.readable || state.error) return { ok: false, paths: [] }
-  if (!state.present) return { ok: true, paths: [] }
-  if (state.value === null || state.value === undefined) return { ok: true, paths: [] }
-  if (typeof state.value !== 'object' || typeof state.value.id !== 'string' || state.value.id.length === 0) {
-    return { ok: false, paths: [] }
+  if (!state.readable || state.error) return failed
+  if (!state.present) return { ok: true, paths: [], environmentPresent: false, environmentId: null }
+  if (state.value === null || state.value === undefined) {
+    return { ok: true, paths: [], environmentPresent: false, environmentId: null }
   }
+  if (typeof state.value !== 'object' || typeof state.value.id !== 'string' || state.value.id.length === 0) {
+    return failed
+  }
+  const environmentId = state.value.id
   const registry = ctx.get?.('workspaceRegistry')
   if (registry === null || typeof registry !== 'object' || typeof registry.environments?.get !== 'function') {
-    return { ok: false, paths: [] }
+    return failed
   }
   let environment
   try {
-    environment = registry.environments.get(state.value.id)
+    environment = registry.environments.get(environmentId)
   } catch {
-    return { ok: false, paths: [] }
+    return failed
   }
   if (environment === null || typeof environment !== 'object' || !Array.isArray(environment.resources)) {
-    return { ok: false, paths: [] }
+    return failed
   }
   const paths = []
   for (const resource of environment.resources) {
     if (resource === null || typeof resource !== 'object' || typeof resource.path !== 'string' || resource.path.length === 0) {
-      return { ok: false, paths: [] }
+      return failed
     }
     paths.push(resource.path)
   }
-  return { ok: true, paths }
+  return { ok: true, paths, environmentPresent: true, environmentId }
 }
 
 /**
@@ -359,7 +364,7 @@ function captureEnvironmentSnapshot(ctx, agent) {
  *
  * @param {any} ctx
  * @param {any} agent
- * @param {WeakMap<object, { ok: boolean, paths: string[] }>} environmentSnapshots
+ * @param {WeakMap<object, { ok: boolean, paths: string[], environmentPresent: boolean, environmentId: string | null, turn: number | null, step: number | null }>} environmentSnapshots
  * @returns {{ ok: true, currentCwd: string, environmentCwds: string[], host: null } | { ok: false }}
  */
 function readWorkspaceView(ctx, agent, environmentSnapshots) {
@@ -387,8 +392,26 @@ function readWorkspaceView(ctx, agent, environmentSnapshots) {
     return { ok: false }
   }
   if (host !== null && host !== undefined) return { ok: false }
-  const environment = environmentSnapshots.get(session) ?? captureEnvironmentSnapshot(ctx, agent)
-  if (environment === null || typeof environment !== 'object' || environment.ok !== true || !Array.isArray(environment.paths)) {
+  const environmentState = readSessionState(session, 'environment')
+  if (!environmentState.readable || environmentState.error) return { ok: false }
+  let environmentPresent = false
+  let environmentId = null
+  if (environmentState.present && environmentState.value !== null && environmentState.value !== undefined) {
+    if (typeof environmentState.value !== 'object' || typeof environmentState.value.id !== 'string' || environmentState.value.id.length === 0) {
+      return { ok: false }
+    }
+    environmentPresent = true
+    environmentId = environmentState.value.id
+  }
+  const environment = environmentSnapshots.get(session)
+  // A Session following an environment needs a turn-start snapshot. Never
+  // rebuild the environment member list from the live registry at call time.
+  if (environment === undefined) {
+    if (!environmentPresent) return { ok: true, currentCwd: current, environmentCwds: [], host: null }
+    return { ok: false }
+  }
+  if (environment === null || typeof environment !== 'object' || environment.ok !== true || !Array.isArray(environment.paths)
+    || environment.environmentPresent !== environmentPresent || environment.environmentId !== environmentId) {
     return { ok: false }
   }
   return { ok: true, currentCwd: current, environmentCwds: environment.paths.slice(), host: null }
@@ -587,14 +610,36 @@ export function apply(ctx, config) {
   const workspacePolicy = resolved.workspacePolicy
   const environmentSnapshots = new WeakMap()
   if (typeof ctx.on === 'function') {
+    ctx.on('agent/created', ({ agent }) => {
+      const session = agent?.session
+      if (session !== null && typeof session === 'object') environmentSnapshots.delete(session)
+    })
     ctx.on('agent/pre-step', async (payload, next) => {
       const agent = payload?.agent
       const session = agent?.session
       if (session !== null && typeof session === 'object') {
-        try {
-          environmentSnapshots.set(session, captureEnvironmentSnapshot(ctx, agent))
-        } catch {
-          environmentSnapshots.set(session, { ok: false, paths: [] })
+        const turn = Number.isInteger(payload?.turn) ? payload.turn : null
+        const step = Number.isInteger(payload?.step) ? payload.step : null
+        const existing = environmentSnapshots.get(session)
+        if (step === 1) {
+          // First step of a turn is the one Host boundary where the followed
+          // environment's member list is selected. Snapshot it once.
+          try {
+            environmentSnapshots.set(session, { ...captureEnvironmentSnapshot(ctx, agent), turn, step })
+          } catch {
+            environmentSnapshots.set(session, {
+              ok: false, paths: [], environmentPresent: false, environmentId: null, turn, step,
+            })
+          }
+        } else if (step !== null && turn !== null && existing !== undefined && existing.turn === turn && existing.ok === true) {
+          // Same turn, later step: keep the turn-start member list. Do not
+          // read registry resource membership again at this boundary.
+        } else {
+          // Missing first step, malformed turn/step, stale previous-turn
+          // snapshot, or a failed first step: fail closed for this combination.
+          environmentSnapshots.set(session, {
+            ok: false, paths: [], environmentPresent: false, environmentId: null, turn, step,
+          })
         }
       }
       return next()

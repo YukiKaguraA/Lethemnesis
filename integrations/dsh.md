@@ -16,6 +16,15 @@
 > not the default fallback), and 0.4 followed-environment directories are
 > snapshotted per step. See
 > [Effective-directory binding addendum](#effective-directory-binding-addendum-b1-2026-12-27).
+>
+> **B2 turn-boundary correction (2026-12-27):** DSH chooses the environment
+> member list at the first step of a turn and reuses it in later steps. B1's
+> per-step snapshot could allow B after its mid-turn registry removal; B2
+> snapshots membership only at `step === 1` and fails closed on a missing first
+> step, stale turn snapshot, or changed environment id. Current directory, host,
+> paths, registry mapping and identity stay per-call checks. See
+> [Effective-directory binding addendum](#effective-directory-binding-addendum-b1-2026-12-27)
+> and [ADR 0005](docs/decisions/0005-dsh-effective-workspace.md).
 
 **Status:** live-verified on DSH Desktop `0.3.0-rc.5` against commit
 `404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). The latest
@@ -674,20 +683,28 @@ all of the following before MCP:
   substituted by `defaultDirectory` or `process.cwd()`. A missing/null state,
   unreadable projection, a non-local `workingDirectory.host(session)`, or a
   directory change to B fails closed with `WORKSPACE_BINDING_MISMATCH`;
-- in 0.4, every directory of the followed session environment, snapshotted at
-  `agent/pre-step` (after the base `session-environment` update), also maps
-  uniquely to the fixed project. A different project, unregistered/nonexistent
+- in 0.4, every directory of the followed session environment's **turn member
+  list** also maps uniquely to the fixed project. The member list is selected
+  at the turn's first `agent/pre-step` (`step === 1`, after the base
+  `session-environment` update) and kept for later steps of that turn; the next
+  turn's first step rebuilds it. A different project, unregistered/nonexistent
   directory, an additional-path ambiguity, or an unresolvable followed
   environment is refused;
 - the real-path registry is re-read at call time. A→A, A→A2 (same project alias),
   reorder and post-removal A-only environments are allowed; A→B and A→B→A allow
   only the A steps, with the B step refused. A removed directory that is still
-  in the current step's snapshot is not hidden; the next pre-step refreshes it.
-  `MAIN_SESSION_REQUIRED` remains first for non-main writes.
+  in the current **turn's** member list is not hidden in later steps; a
+  directory added mid-turn is not effective until the next turn's first step.
+  A missing first step, stale previous-turn snapshot, malformed turn/step, or a
+  changed environment projection id fails closed and does not fall back to the
+  live registry. `MAIN_SESSION_REQUIRED` remains first for non-main writes.
 
-`agent/pre-step` is the Host hook for the per-step environment snapshot.
+`agent/pre-step` is the Host hook for the turn-boundary environment snapshot;
+the current directory, host, real paths, registry mapping and identity are still
+rechecked on every call (no whole-workspace cache). B2's external four-item
+turn-contract test is 4/4 (B1 was 2/4).
 `workspaceRegistry` is optional and may be unavailable when the guard plugin is
-applied; it is read at pre-step/call time. The 0.4 default headless composition
+applied; it is read at the turn's first pre-step. The 0.4 default headless composition
 has no workspace registry and a null environment, so it stays single-directory;
 0.3 has no `session-environment` projection, so DSH-03 multi-directory is not
 applicable to 0.3. Unknown or unreadable environment state is a closed gate, not

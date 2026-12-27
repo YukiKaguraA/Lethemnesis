@@ -34,14 +34,18 @@ session header. The current directory is read from the Host
 `defaultDirectory`/`process.cwd()`. A non-null `workingDirectory.host(session)`
 (an execution host this Host cannot verify) fails closed. In DSH 0.4, when the
 session follows a workspace environment, every directory in that environment is
-also an effective directory; the environment is snapshotted during
-`agent/pre-step`, after the base `session-environment` plugin has updated it, and
-the snapshot is used for tool calls in that step. A directory added/removed after
-the snapshot remains effective for the current step and is not hidden; the next
-pre-step refreshes the snapshot. `workspaceRegistry` is optional and may be
-unavailable at plugin apply time; an environment id that cannot be resolved at
-pre-step/call time fails closed. DSH 0.3 has no `session-environment` projection,
-so it has no extra environment directories.
+also an effective directory. DSH's `session-environment` selects the turn's
+member list at the first step of a turn and reuses it in later steps; the guard
+snapshots that list only at the corresponding `agent/pre-step` (`step === 1`,
+after the base plugin's update). Later steps of the same turn keep the turn
+snapshot; the next turn's first step rebuilds it. A directory removed from the
+registry after the first step remains effective for the current turn and is not
+hidden; a directory added mid-turn is not effective until the next turn's first
+step. Missing first step, stale previous-turn snapshot, malformed turn/step, or a
+changed environment projection id fails closed (no live-registry fallback).
+`workspaceRegistry` is optional and may be unavailable at plugin apply time; it
+is read at the turn's first pre-step. DSH 0.3 has no `session-environment`
+projection, so it has no extra environment directories.
 
 Every one of the header, current and effective-environment directories must map
 through the real-path registry to exactly one project; all must equal the fixed
@@ -73,6 +77,9 @@ Workspace binding rules:
   claimed by two projects is not accepted. The MCP adapter process cwd (which may be
   the checkout) and `workingDirectory.get()`'s default fallback are never used as
   the user-session cwd.
+- environment membership is cached only at the turn boundary; current directory,
+  host, path existence, unique project mapping, registry changes and identity
+  remain per-call checks.
 
 When `server` is configured the plugin also registers the MCP entry with
 `ctx.mcpManager.register(...)`. The registration belongs to this plugin's lifetime:
