@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+import { createStore } from '../core/store.ts'
 import {
   MAIN_SESSION_REQUIRED_CODE,
   MAIN_SESSION_REQUIRED_MESSAGE,
@@ -409,6 +410,34 @@ test('workspace preflight maps only registered real paths and fails closed', asy
     }).ok, false)
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('unbinding B does not disable the managed entry for A', async () => {
+  const { root, dataDir, dirA, dirB } = await makeWorkspaceFixture()
+  try {
+    const store = createStore({ dataDir })
+    const check = (cwd: string, projectId: string, allow: boolean) => {
+      const agent = { ...mainAgent, session: { header: { ...mainAgent.session.header, cwd } } }
+      for (const policy of [{ dataDir, workspaceDir: cwd }, { dataDir, projectId }]) {
+        assert.equal(preflightWorkspace({ ...policy, sessionCwd: cwd }).ok, allow)
+        for (const operation of ['brief', 'search', 'get', 'propose']) {
+          const decision = evaluateToolCall({ name: PREFIX + operation, agent }, prefixes, policy)
+          assert.equal(decision?.allow, allow)
+          if (!allow) assert.equal(decision?.code, WORKSPACE_BINDING_MISMATCH_CODE)
+        }
+      }
+    }
+    check(dirA, 'proj-a', true)
+    check(dirB, 'proj-b', true)
+    await store.updateProjectAliases('proj-b', { paths: [] })
+    check(dirB, 'proj-b', false)
+    check(dirA, 'proj-a', true)
+    await store.updateProjectAliases('proj-b', { paths: [dirB] })
+    check(dirB, 'proj-b', true)
+    check(dirA, 'proj-a', true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })
 

@@ -143,7 +143,9 @@ function readProjectRegistry(dataDir) {
   const projects = []
   for (const [projectId, entry] of Object.entries(rawProjects)) {
     if (projectId.length === 0 || entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null
-    if (!Array.isArray(entry.paths) || entry.paths.length === 0) return null
+    if (!Array.isArray(entry.paths)) return null
+    // Clearing the last alias unbinds just this project.
+    if (entry.paths.length === 0) continue
     const paths = []
     for (const alias of entry.paths) {
       if (typeof alias !== 'string' || alias.trim().length === 0) return null
