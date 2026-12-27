@@ -23,34 +23,56 @@ The guard is a Host plugin (`ctx.tools.guard`) that runs after policy/approval a
   `propose` is denied with `MAIN_SESSION_REQUIRED`. An absent header is never turned
   into depth 0.
 
-For a managed entry (`server` configured), **every** guarded call additionally
-rechecks the live `session.header.cwd` against the entry's trusted workspace
-binding and the project registry **before the MCP adapter is called**. The actual
-session directory must resolve to one registered project; its project id must equal
-the fixed binding (and, for an explicitly supplied expected project, that expected
-id too). The fixed binding comes from `LETHEMNESIS_WORKSPACE_DIR` and/or
+For a managed entry (`server` configured), **every** guarded call checks all
+effective workspace directories against the entry's trusted binding and the project
+registry **before the MCP adapter is called**. `session.header.cwd` is the
+original/startup directory and remains a required constraint, but it is **not** the
+live current directory: DSH can change the current directory without rewriting the
+session header. The current directory is read from the Host
+`workingDirectory` Session projection (the recorded state) and must agree with
+`workingDirectory.get(session)`. A missing projection is not replaced by
+`defaultDirectory`/`process.cwd()`. A non-null `workingDirectory.host(session)`
+(an execution host this Host cannot verify) fails closed. In DSH 0.4, when the
+session follows a workspace environment, every directory in that environment is
+also an effective directory; the environment is snapshotted during
+`agent/pre-step`, after the base `session-environment` plugin has updated it, and
+the snapshot is used for tool calls in that step. A directory added/removed after
+the snapshot remains effective for the current step and is not hidden; the next
+pre-step refreshes the snapshot. `workspaceRegistry` is optional and may be
+unavailable at plugin apply time; an environment id that cannot be resolved at
+pre-step/call time fails closed. DSH 0.3 has no `session-environment` projection,
+so it has no extra environment directories.
+
+Every one of the header, current and effective-environment directories must map
+through the real-path registry to exactly one project; all must equal the fixed
+binding (and an explicitly supplied expected project when present). The fixed
+binding comes from `LETHEMNESIS_WORKSPACE_DIR` and/or
 `LETHEMNESIS_PROJECT_ID` in `server.env`; the registry is read at call time from
 `<LETHEMNESIS_DATA_DIR>\registry.json`. Missing/relative/nonexistent cwd, missing or
 corrupt registry, unregistered paths, prefix-only matches (for example a
-subdirectory or sibling), an ambiguous path mapping, or a session cwd that changed
-after the first call all fail closed with `WORKSPACE_BINDING_MISMATCH`, without
-calling MCP. `MAIN_SESSION_REQUIRED` still applies to non-main writes. Non-main
-sessions (including `subagent` and `subagent_fork`) can read only when this
-workspace check passes; read still requires host-verifiable workspace information.
+subdirectory or sibling), ambiguous path mappings, an unresolvable environment,
+or a non-local execution host all fail closed with `WORKSPACE_BINDING_MISMATCH`,
+without calling MCP. `MAIN_SESSION_REQUIRED` still applies first to non-main
+writes. Non-main sessions (including `subagent` and `subagent_fork`) can read only
+when this workspace check passes; read still requires host-verifiable workspace
+information.
 
 Workspace binding rules:
 
 - a fixed `LETHEMNESIS_WORKSPACE_DIR` must resolve through the trusted registry to
   one project, and its optional `LETHEMNESIS_PROJECT_ID` must agree with that
   project;
-- an entry with only `LETHEMNESIS_PROJECT_ID` accepts a session cwd only if the
+- an entry with only `LETHEMNESIS_PROJECT_ID` accepts a session directory only if the
   registry maps that exact path to that project;
 - a project with several registered paths treats them as aliases of that same
   project (a registered alias is accepted; unregistered subdirectories and
   lookalike paths are not);
-- the session cwd is canonicalized with the host's real path and compared exactly
-  against registered paths. The MCP adapter process cwd (which may be the checkout)
-  is never used as the user-session cwd.
+- the header, current and environment directories are each canonicalized with the
+  host's real path and compared exactly against registered paths. A directory from
+  another project, an unregistered path, a removed directory or an additional path
+  claimed by two projects is not accepted. The MCP adapter process cwd (which may be
+  the checkout) and `workingDirectory.get()`'s default fallback are never used as
+  the user-session cwd.
 
 When `server` is configured the plugin also registers the MCP entry with
 `ctx.mcpManager.register(...)`. The registration belongs to this plugin's lifetime:
@@ -101,11 +123,13 @@ omit `--session-cwd` or substitute this CLI's cwd:
 ```powershell
 node '<lethemnesis-checkout>\integrations\dsh\host-guard\preflight.mjs' `
   --session-cwd '<actual session cwd>' `
+  [--additional-cwd '<another effective session directory>']... `
   --data-dir '<data dir>' `
   --workspace-dir '<registered project workspace>' `
   --expected-project-id '<expected project id>'
 ```
 
+`--additional-cwd` is repeatable for multi-directory environments known at startup.
 The options default from `LETHEMNESIS_DATA_DIR`, `LETHEMNESIS_WORKSPACE_DIR` and
 `LETHEMNESIS_PROJECT_ID` when not passed. Exit 0 means the actual cwd, fixed
 binding and expected project agree through the registry; exit 1 means rejection

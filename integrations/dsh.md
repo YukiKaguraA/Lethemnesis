@@ -8,6 +8,14 @@
 > **Workspace-binding addendum (2026-12-27):** the Host guard now also checks the
 > live session cwd against the fixed project binding; see
 > [Workspace-binding recheck addendum](#workspace-binding-recheck-addendum-2026-12-27).
+>
+> **Effective-directory addendum (B1, 2026-12-27):** the header-only reading in
+> ADR 0004/2026-12-27 addendum is superseded by
+> [ADR 0005](docs/decisions/0005-dsh-effective-workspace.md): the live current
+> directory is the recorded `workingDirectory` projection (not `header.cwd` and
+> not the default fallback), and 0.4 followed-environment directories are
+> snapshotted per step. See
+> [Effective-directory binding addendum](#effective-directory-binding-addendum-b1-2026-12-27).
 
 **Status:** live-verified on DSH Desktop `0.3.0-rc.5` against commit
 `404ce083095a13bc0a3dbc221e2cd19381ad7897` (Wave 2.1, clean tree). The latest
@@ -552,6 +560,13 @@ policy.
 
 ## Workspace-binding recheck addendum (2026-12-27)
 
+> **B1 follow-up:** this section is kept as the historical record of the first
+> workspace gate. Its `session.header.cwd`-only rule was disproved natively on
+> DSH 0.3/0.4 and is superseded by
+> [ADR 0005](docs/decisions/0005-dsh-effective-workspace.md) and the
+> [effective-directory addendum](#effective-directory-binding-addendum-b1-2026-12-27)
+> below.
+
 **Why.** The earlier main-session guard verified only session identity. If the
 managed entry was pinned to workspace A while the live DSH session header had
 `cwd: B`, a valid main session from B could still call the entry with target A:
@@ -634,3 +649,58 @@ even if a launcher is bypassed or a session directory changes.
   remains identity-only because it has no trusted workspace binding; use the
   managed entry for any H01 workspace claim. H02 was not rerun; this change is
   limited to the Host workspace gate, preflight CLI, tests and documentation.
+
+## Effective-directory binding addendum (B1, 2026-12-27)
+
+**Why this supersedes the header-only check.** Native B0 on the same Lethemnesis
+commit in both DSH `0.3.0-rc.5` and `0.4.0-rc.1` showed that DSH can move the
+live current directory while the Session header keeps its original `cwd`.
+`ctx.workingDirectory.set(agent, B)` produced `workspace-root/change` and a
+runtime `Current working directory: B`, but `header.cwd` stayed A; the guard
+allowed fixed-A reads and writes. In 0.4, mounting `workspaceRegistry` also made
+`Other directories of this session` real; an environment `[A1, B]` or
+`[A1, C]` (C unregistered) likewise allowed a fixed-A entry to read and write.
+The decision is recorded in
+[ADR 0005](docs/decisions/0005-dsh-effective-workspace.md).
+
+**Call-time evidence.** For a managed entry, every guarded call must now satisfy
+all of the following before MCP:
+
+- the original `session.header.cwd` still maps through the real-path registry to
+  the fixed project (startup constraint; a header B / current A session remains
+  refused even after bypassing preflight);
+- the live current directory is the recorded `workingDirectory` Session
+  projection value, agrees with `ctx.workingDirectory.get(session)`, and is not
+  substituted by `defaultDirectory` or `process.cwd()`. A missing/null state,
+  unreadable projection, a non-local `workingDirectory.host(session)`, or a
+  directory change to B fails closed with `WORKSPACE_BINDING_MISMATCH`;
+- in 0.4, every directory of the followed session environment, snapshotted at
+  `agent/pre-step` (after the base `session-environment` update), also maps
+  uniquely to the fixed project. A different project, unregistered/nonexistent
+  directory, an additional-path ambiguity, or an unresolvable followed
+  environment is refused;
+- the real-path registry is re-read at call time. A→A, A→A2 (same project alias),
+  reorder and post-removal A-only environments are allowed; A→B and A→B→A allow
+  only the A steps, with the B step refused. A removed directory that is still
+  in the current step's snapshot is not hidden; the next pre-step refreshes it.
+  `MAIN_SESSION_REQUIRED` remains first for non-main writes.
+
+`agent/pre-step` is the Host hook for the per-step environment snapshot.
+`workspaceRegistry` is optional and may be unavailable when the guard plugin is
+applied; it is read at pre-step/call time. The 0.4 default headless composition
+has no workspace registry and a null environment, so it stays single-directory;
+0.3 has no `session-environment` projection, so DSH-03 multi-directory is not
+applicable to 0.3. Unknown or unreadable environment state is a closed gate, not
+an implicit single-directory session.
+
+**Startup preflight.** `preflight.mjs` keeps `--session-cwd` and accepts repeated
+`--additional-cwd` for other effective directories known at startup; all supplied
+paths share the same fixed-project/alias validation. It is an early check only;
+the call-time Host gate remains the enforcement.
+
+**Isolation and limits.** B1 was verified natively on both hosts in fresh
+isolated homes/profiles/synthetic libraries; see the local B1/DSH-04–05 handoff
+receipt. A native DSH scenario with a missing/unparseable live current directory
+is not constructible (the host recovers/rejects it before the call); that and a
+real remote execution host remain component/fail-closed cases. Guard-only prefix
+mode (no managed server and no trusted binding) remains identity-only.

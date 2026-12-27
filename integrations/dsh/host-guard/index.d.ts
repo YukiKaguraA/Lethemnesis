@@ -50,8 +50,15 @@ export interface WorkspacePreflightResult {
 export function resolveWorkspacePolicy(env: Record<string, string> | undefined): WorkspacePolicy | undefined
 export function preflightWorkspace(input: WorkspacePolicy & {
   sessionCwd?: unknown
+  additionalCwds?: unknown[]
   expectedProjectId?: string
 }): WorkspacePreflightResult
+export interface WorkspaceView {
+  ok: true
+  currentCwd: string
+  environmentCwds: string[]
+  host: null
+}
 export function resolveHostGuardConfig(config: unknown): {
   prefixes: string[]
   server?: ManagedServerConfig
@@ -61,6 +68,7 @@ export function evaluateToolCall(
   execution: { name: string; agent?: { session?: { header?: unknown } } },
   prefixes: readonly string[],
   workspacePolicy?: WorkspacePolicy,
+  workspaceView?: WorkspaceView | { ok: false },
 ):
   | {
       allow: boolean
