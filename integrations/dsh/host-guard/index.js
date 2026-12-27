@@ -618,10 +618,10 @@ export function apply(ctx, config) {
       const agent = payload?.agent
       const session = agent?.session
       if (session !== null && typeof session === 'object') {
-        const turn = Number.isInteger(payload?.turn) ? payload.turn : null
-        const step = Number.isInteger(payload?.step) ? payload.step : null
+        const turn = Number.isSafeInteger(payload?.turn) && payload.turn > 0 ? payload.turn : null
+        const step = Number.isSafeInteger(payload?.step) && payload.step > 0 ? payload.step : null
         const existing = environmentSnapshots.get(session)
-        if (step === 1) {
+        if (turn !== null && step === 1) {
           // First step of a turn is the one Host boundary where the followed
           // environment's member list is selected. Snapshot it once.
           try {

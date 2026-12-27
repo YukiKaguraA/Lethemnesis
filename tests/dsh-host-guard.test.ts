@@ -180,7 +180,7 @@ function makeHostContext(options: { registry?: any, defaultCwd?: string } = {}) 
         await listener({ agent, signal: new AbortController().signal })
       }
     },
-    async emitPreStep(agent: any, turn = 1, step = 1) {
+    async emitPreStep(agent: any, turn: any, step: any) {
       for (const listener of listeners.get('agent/pre-step') ?? []) {
         await listener({ agent, turn, step, signal: new AbortController().signal }, async () => {})
       }
@@ -930,6 +930,67 @@ test('B1/B2: environment membership follows the turn boundary; per-call checks r
     const missingFirst = makeAgent({ environment: { id: 'env' } })
     await host.emitPreStep(missingFirst, 12, 2)
     expectFor(missingFirst, false)
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('B2 P2: malformed turn/step metadata fails closed and is never defaulted', async () => {
+  const fixture = await makeWorkspaceFixture()
+  try {
+    const resources = { env: [fixture.dirMulti1, fixture.dirMulti2] }
+    const host = makeHostContext()
+    apply(host.ctx, {
+      toolPrefixes: [PREFIX, 'mcp__lethemnesis_alias__'],
+      server: {
+        serverName: 'lethemnesis',
+        command: 'node',
+        env: {
+          LETHEMNESIS_DATA_DIR: fixture.dataDir,
+          LETHEMNESIS_ACTOR_ID: 'fixture-actor',
+          LETHEMNESIS_INSTANCE: 'fixture-instance',
+          LETHEMNESIS_WORKSPACE_DIR: fixture.dirMulti1,
+        },
+      },
+    })
+    host.setRegistry(makeEnvironmentRegistry(resources))
+    const names = [PREFIX, 'mcp__lethemnesis_alias__']
+    const cases: [string, any, any, boolean, boolean][] = [
+      ['valid first step', 1, 1, false, false],
+      ['valid subsequent step', 1, 2, true, false],
+      ['missing first step', 1, 2, false, true],
+      ['wrong turn for subsequent step', 2, 2, true, true],
+      ['missing turn at first step', undefined, 1, false, true],
+      ['nonintegral turn at first step', 1.5, 1, false, true],
+      ['turn zero at first step', 0, 1, false, true],
+      ['negative turn at first step', -1, 1, false, true],
+      ['step zero after valid first step', 1, 0, true, true],
+      ['negative step after valid first step', 1, -1, true, true],
+      ['missing step after valid first step', 1, undefined, true, true],
+      ['nonintegral step after valid first step', 1, 1.5, true, true],
+    ]
+    for (const [label, turn, step, prior, blocked] of cases) {
+      const agent = withHostState({
+        id: 'fixture-session',
+        options: {},
+        session: {
+          header: {
+            version: 4, id: 'fixture-session', delegationDepth: 0, isSeeded: false, cwd: fixture.dirMulti1,
+          },
+        },
+      }, { environment: { id: 'env' } })
+      if (prior) await host.emitPreStep(agent, 1, 1)
+      // Pass turn/step explicitly, including undefined: the fixture must not
+      // default a missing metadata field to 1.
+      await host.emitPreStep(agent, turn, step)
+      for (const prefix of names) {
+        for (const operation of ['brief', 'search', 'get', 'propose']) {
+          const result = host.hook({ name: `${prefix}${operation}`, agent })
+          if (blocked) assert.equal(result?.info?.code, WORKSPACE_BINDING_MISMATCH_CODE, `${label}: ${prefix}${operation}`)
+          else assert.equal(result, undefined, `${label}: ${prefix}${operation}`)
+        }
+      }
+    }
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
   }

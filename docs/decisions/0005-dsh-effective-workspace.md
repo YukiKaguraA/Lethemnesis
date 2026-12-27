@@ -73,10 +73,13 @@ no directory evidence, even if the fallback happens to equal the trusted A path.
    `agent/pre-step` events of the same turn keep that snapshot; the next turn's
    `step === 1` rebuilds it. Removing B after the first step does not hide B for
    the current turn; adding B after it does not make B effective until the next
-   turn. Missing first step, stale previous-turn snapshot, malformed turn/step,
-   or a changed environment projection id fails closed rather than rebuilding
-   from the live registry. Current directory, path existence, registry mapping
-   and identity remain per-call checks (no whole-workspace cache). The
+   turn. Turn and step must be positive safe integers; zero, negative,
+   fractional, missing or non-finite values are not valid event metadata, and
+   `step === 1` without a valid positive turn is not a first step. Missing first
+   step, stale previous-turn snapshot, malformed turn/step, or a changed
+   environment projection id fails closed rather than rebuilding from the live
+   registry. Current directory, path existence, registry mapping and identity
+   remain per-call checks (no whole-workspace cache). The
    environment id is read from the `environment` projection; if an id is recorded
    but `workspaceRegistry` or the environment record is unreadable, the call fails
    closed. DSH 0.3 has no `session-environment` projection and therefore no

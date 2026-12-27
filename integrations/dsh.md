@@ -695,9 +695,12 @@ all of the following before MCP:
   only the A steps, with the B step refused. A removed directory that is still
   in the current **turn's** member list is not hidden in later steps; a
   directory added mid-turn is not effective until the next turn's first step.
-  A missing first step, stale previous-turn snapshot, malformed turn/step, or a
-  changed environment projection id fails closed and does not fall back to the
-  live registry. `MAIN_SESSION_REQUIRED` remains first for non-main writes.
+  Turn and step must be positive safe integers; zero, negative, fractional,
+  missing or non-finite values are invalid, and `step === 1` without a valid
+  positive turn is not a first step. A missing first step, stale previous-turn
+  snapshot, malformed turn/step, or a changed environment projection id fails
+  closed and does not fall back to the live registry. `MAIN_SESSION_REQUIRED`
+  remains first for non-main writes.
 
 `agent/pre-step` is the Host hook for the turn-boundary environment snapshot;
 the current directory, host, real paths, registry mapping and identity are still

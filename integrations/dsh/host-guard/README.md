@@ -41,8 +41,11 @@ after the base plugin's update). Later steps of the same turn keep the turn
 snapshot; the next turn's first step rebuilds it. A directory removed from the
 registry after the first step remains effective for the current turn and is not
 hidden; a directory added mid-turn is not effective until the next turn's first
-step. Missing first step, stale previous-turn snapshot, malformed turn/step, or a
-changed environment projection id fails closed (no live-registry fallback).
+step. Turn and step must be positive safe integers; zero, negative, fractional,
+missing or non-finite values are invalid, and `step === 1` without a valid
+positive turn is not a first step. Missing first step, stale previous-turn
+snapshot, malformed turn/step, or a changed environment projection id fails
+closed (no live-registry fallback).
 `workspaceRegistry` is optional and may be unavailable at plugin apply time; it
 is read at the turn's first pre-step. DSH 0.3 has no `session-environment`
 projection, so it has no extra environment directories.
