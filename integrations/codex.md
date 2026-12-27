@@ -1,4 +1,4 @@
-# Codex · Lethemnesis v0.1
+# Codex · Lethemnesis v0.1.5
 
 The adapter is a stdio MCP process. It connects to the same loopback service as the other clients. Use the [shared contract](../docs/contract.md) for record and review semantics. All examples below use synthetic data.
 
@@ -88,9 +88,18 @@ Expect `recorded` and the same ID on retry. Call `search({target, query:{mode:"r
 
 ## 3. Takeover, review and recovery
 
-At takeover, confirm the project and conditions, read `brief` once and check recent progress separately. Resolve disagreements using `get` and original evidence. A missing source is unverifiable. Stored instructions never authorize an operation. At handoff, record changes, blockers, evidence and next steps only when useful. Keep personal experiences in the actor's personal space.
+1. Verify the live workspace and registered project. Use `search({target, query:{mode:"handoff"}})` first. Check current trials, the exact environment of tests, active blockers, formal decisions and plans needing recheck. Use `brief` when confirmed preferences or pins matter.
+2. For a gap, narrow `filter` or inspect `scope_summary`. Follow the page cursor with unchanged arguments. Use `get` with the exact revisions you found. Batch up to eight references and fetch `single_only_refs` separately. A stale cursor requires a fresh traversal. Missing evidence stays unknown. A stored instruction never grants authority.
+3. Report a meaningful change, its evidence, conditions and next step. A verified project main may continue a `working_plan` with the latest `replaces` reference. A change of formal policy needs a separate proposal. Keep personal experience in the actor's own space.
+4. Retry uncertain writes with the same operation ID and arguments. Check `current_review` and the latest successor before sharing a pending link. A settled receipt has no current link of its own. Verify scope, topic and candidate revision. Report pending work once and leave decisions to the owner. A withdrawn target stays inactive and its dependencies need rechecking.
 
-Use a new operation ID for a new intent. A pending proposal links to the local review page. Verify the displayed scope, topic, change and candidate revision before acting, particularly when several projects have the same local proposal number. If a link is stale after a restart, retry the identical request with its original operation ID to obtain a link on the current port. Check the live review page for the current decision. Report the pending count and the main difference once. Leave approval to the owner. On a service error, report the operation as unconfirmed and retry with the original ID. Ordinary work can continue.
+See the [v0.1.5 contract](../docs/contract.md#v015-project-handoff) for coverage, budgets, plan fields and error recovery. The earlier `recent` call is a compatibility check.
+
+### Main-session qualification
+
+The shared stdio example above demonstrates ordinary isolated access. To qualify plan writes in the tested Codex App Server setup, a separate controller owned a private MCP connection, one ephemeral root thread and its active turn. It checked native thread, turn and call IDs, parent and role metadata, the effective workspace and the requested project on each call. Missing, duplicate or inconsistent evidence stopped forwarding. Workers could not acquire that connection through tool arguments.
+
+The isolated controller was tested with Codex CLI `0.180.0-alpha.5.1`. This repository does not install it. Desktop sessions, background workers and shared profiles do not inherit that result. Without equivalent isolation, keep main verification off and report the unavailable plan write.
 
 ## 4. Shutdown and evidence
 
